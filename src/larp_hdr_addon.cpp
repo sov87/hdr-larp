@@ -1,4 +1,4 @@
-// larp-hdr.addon64 v1.2.1 - RenoDX HDR Add-on for larp (ReShade 6+)
+// larp-hdr.addon64 v1.3.0 - RenoDX HDR Add-on for larp (ReShade 6+)
 // - Unlocks native HDR10 / scRGB presentation on larp-based builds and forks
 //   via Xbox GDK HDR GUID discovery + DXGI SetColorSpace1 (steps aside if LARP_HDR=1 is active).
 // - Injects a true pre-UI linear AP1 RenoDX tone mapper + OKLab/OKLCh color science + full-range
@@ -2199,7 +2199,7 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     const bool ui_synced = g_hdr_applied.load(std::memory_order_relaxed) && pq_psos > 0u && (ui_psos > 0u || planes_ui_draws > 0u);
 
     // Status Banner
-    ImGui::Text("RenoDX HDR v1.2.1 (larp-hdr.addon64)");
+    ImGui::Text("RenoDX HDR v1.3.0 (larp-hdr.addon64)");
     ImGui::Separator();
 
     if (sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
@@ -2601,7 +2601,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         case DLL_PROCESS_ATTACH:
             if (!reshade::register_addon(hinst)) return FALSE;
             load_config();
-            log_info("Loaded larp-hdr RenoDX v1.2.1 (mode=%d, tm_hook=%d, tm_type=%d)",
+            log_info("Loaded larp-hdr RenoDX v1.3.0 (mode=%d, tm_hook=%d, tm_type=%d)",
                      g_cfg.mode, g_cfg.enable_tonemapper_hook, g_cfg.tone_map_type);
             install_larp_hdr_hook();
             reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
