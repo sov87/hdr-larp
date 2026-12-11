@@ -1511,6 +1511,9 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
     uint32_t planes_pc_idx = UINT32_MAX;
     uint32_t planes_pc_words = 0;
     bool planes_has_t0 = false;
+    // larp-dilih >= 1.3 binds t0 + t1 in one SRV range (planes.rs `over` plane for LARP_FUSED_COMPOSITE);
+    // older larp forks bind t0 alone. The planes PS signature match is the real discriminator.
+    auto planes_srv_count_ok = [](uint32_t n) { return n >= 1u && n <= 2u; };
 
     for (uint32_t i = 0; i < param_count; ++i) {
         const auto &p = params[i];
@@ -1533,7 +1536,7 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
             if ((static_cast<uint32_t>(p.push_descriptors.visibility) & kPixelBit) != 0u &&
                 p.push_descriptors.type == reshade::api::descriptor_type::shader_resource_view &&
                 p.push_descriptors.dx_register_index == 0u && p.push_descriptors.dx_register_space == 0u &&
-                p.push_descriptors.count == 1u) {
+                planes_srv_count_ok(p.push_descriptors.count)) {
                 planes_has_t0 = true;
             }
         } else if (p.type == reshade::api::pipeline_layout_param_type::descriptor_table_with_flags ||
@@ -1544,7 +1547,7 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
                 if ((static_cast<uint32_t>(r[j].visibility) & kPixelBit) != 0u &&
                     r[j].static_samplers == nullptr &&
                     r[j].type == reshade::api::descriptor_type::shader_resource_view &&
-                    r[j].dx_register_index == 0u && r[j].dx_register_space == 0u && r[j].count == 1u) {
+                    r[j].dx_register_index == 0u && r[j].dx_register_space == 0u && planes_srv_count_ok(r[j].count)) {
                     planes_has_t0 = true;
                 }
             }
@@ -1554,7 +1557,7 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
             for (uint32_t j = 0; j < rc && r; ++j) {
                 if ((static_cast<uint32_t>(r[j].visibility) & kPixelBit) != 0u &&
                     r[j].type == reshade::api::descriptor_type::shader_resource_view &&
-                    r[j].dx_register_index == 0u && r[j].dx_register_space == 0u && r[j].count == 1u) {
+                    r[j].dx_register_index == 0u && r[j].dx_register_space == 0u && planes_srv_count_ok(r[j].count)) {
                     planes_has_t0 = true;
                 }
             }
