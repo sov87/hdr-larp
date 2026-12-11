@@ -119,9 +119,10 @@ cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (
 // ============================================================================
 // RenoDX v1.1.0 Pre-UI Linear AP1 HDR Tonemapper & OKLab Grading (b13, space50)
 // ============================================================================
+#include "test35.hlsl"
 cbuffer RenoDXConfig : register(b13, space50)
 {
-    float rdx_tone_map_type;        // [0] 0=Vanilla+, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard, 5=Neutwo, 6=ExpRolloff
+    float rdx_tone_map_type;        // [0] 0=Vanilla+, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard, 5=Neutwo, 6=ExpRolloff, 7=PsychoV35
     float rdx_peak_nits;            // [1] Target display peak brightness (nits)
     float rdx_game_nits;            // [2] Game paper white brightness (nits, ref 203)
     uint  rdx_heap_view_slot;       // [3] Host larp heap_view_slot (e.g. 606783; auto-detected from DXIL)
@@ -141,6 +142,16 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_white_clip;           // [17] White clip in paper-white multiples (<= 0 = auto)
     float rdx_shoulder_start;       // [18] Shoulder start fraction of peak (<= 0 = curve default)
     float rdx_ui_flags;             // [19] 6c94/886e: >0.5=cb1 sync; PS_Composite: bit0=NoGrad, bit1=NoOverlay, bit2=NoVig
+    float rdx_psychov_cone_response_exponent; // [20]
+    float rdx_psychov_adaptive_anchor;        // [21]
+    float rdx_psychov_background_anchor;      // [22]
+    float rdx_psychov_gamut_compression;      // [23]
+    float rdx_psychov_target_gamut;           // [24] 0=BT.709, 1=BT.2020
+    float rdx_psychov_compression;            // [25] 0=automatic
+    float rdx_psychov_human_gamut_conditioning; // [26]
+    float rdx_psychov_gamut_fill;             // [27]
+    float rdx_psychov_fit_mode;               // [28] 0..4
+    float rdx_psychov_fit_power;              // [29] 0=exact
 };
 
 static const float3 RDX_AP1_LUMA = float3(0.272228718f, 0.674081683f, 0.0536895208f);
@@ -232,6 +243,35 @@ float3 rdx_clamp_ap1_gamut(float3 c, float peak)
         c = lerp(float3(y, y, y), c, t);
     }
     return clamp(c, 0.0f, peak);
+}
+
+float3 rdx_tonemap_psychov35(float3 scene_bt709, float peak)
+{
+    float3 mapped_bt709 = renodx::tonemap::psychov::psychotm_test35(
+        scene_bt709, peak,
+        rdx_exposure, rdx_highlights, rdx_shadows, rdx_contrast, rdx_saturation, 1.0f, 100.0f,
+        1.0f, 1.0f, 0, rdx_psychov_cone_response_exponent,
+        float3(rdx_psychov_adaptive_anchor, rdx_psychov_adaptive_anchor, rdx_psychov_adaptive_anchor),
+        float3(rdx_psychov_background_anchor, rdx_psychov_background_anchor, rdx_psychov_background_anchor),
+        rdx_psychov_gamut_compression, (int)round(rdx_psychov_target_gamut), 1.0f,
+        rdx_psychov_compression, renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
+        rdx_psychov_human_gamut_conditioning > 0.5f,
+        rdx_psychov_gamut_fill > 0.5f,
+        (int)round(rdx_psychov_fit_mode), rdx_psychov_fit_power);
+
+    if (rdx_flare > 0.001f)
+    {
+        float y = dot(mapped_bt709, float3(0.2126f, 0.7152f, 0.0722f));
+        if (y > 1e-6f)
+        {
+            float k = rdx_flare * 0.005f;
+            mapped_bt709 *= y / (y + k);
+        }
+    }
+
+    float3 mapped_ap1 = mul(renodx::color::BT709_TO_AP1_MAT, mapped_bt709);
+    // PsychoV35 fits to BT.2020; preserve signed AP1 for the output encoder.
+    return mapped_ap1;
 }
 
 // Perceptual OKLab saturation scaling (constant perceptual hue, smooth gamut safety)
@@ -1491,12 +1531,29 @@ void frag_main()
         float _3374 = ((_235 == 0.0f) || _3372) ? 0.0f : _236;
         precise float _237 = 0.5f * _231;
         float _3376 = _3372 ? 0.0f : _237;
-        uint rdx_lut_slot = min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u);
-        float4 _3404 = heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_232), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_233), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_234), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376)), 0.0f);
-        float3 rdx_out = _3404.xyz;
-        if (rdx_flags > 0.5f && rdx_is_hdr)
+        int rdx_tm = (int)round(rdx_tone_map_type);
+        float3 rdx_out;
+        if (rdx_flags > 0.5f && rdx_is_hdr && rdx_tm == 7)
         {
-            int rdx_tm = (int)round(rdx_tone_map_type);
+            // Blend the signal entering LUT1 with the fully graded QuasiLog decode.
+            float3 rdx_ungraded_bt709 = float3(asfloat(_3087), asfloat(_3086), asfloat(_3088));
+            float3 rdx_scene_bt709 = float3(
+                0.18f * exp2(_232),
+                0.18f * exp2(_233),
+                0.18f * exp2(_234)) - 0.00310505204834044f;
+            rdx_scene_bt709 = lerp(rdx_ungraded_bt709, rdx_scene_bt709, saturate(rdx_color_grade_strength));
+            float rdx_eff_peak = max(rdx_peak_nits, 100.0f);
+            float rdx_eff_game = clamp(rdx_game_nits, 50.0f, rdx_eff_peak);
+            float rdx_peak_ratio = max(rdx_eff_peak / rdx_eff_game, 1.0f);
+            rdx_out = rdx_tonemap_psychov35(rdx_scene_bt709, rdx_peak_ratio) * rdx_eff_game;
+        }
+        else
+        {
+            uint rdx_lut_slot = min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u);
+            float4 _3404 = heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_232), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_233), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_234), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376)), 0.0f);
+            rdx_out = _3404.xyz;
+            if (rdx_flags > 0.5f && rdx_is_hdr)
+            {
             const float rdx_units_per_nit = 1.0f;
 
             float rdx_eff_peak = max(rdx_peak_nits, 100.0f);
@@ -1610,10 +1667,13 @@ void frag_main()
                     rdx_mapped = rdx_tonemap_reinhard(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
                 else if (rdx_tm == 5)
                     rdx_mapped = rdx_tonemap_neutwo(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
+                else if (rdx_tm == 6)
+                    rdx_mapped = rdx_tonemap_exprolloff(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
                 else
                     rdx_mapped = rdx_tonemap_exprolloff(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
 
                 rdx_out = rdx_mapped * rdx_pw_units;
+            }
             }
         }
         _3412 = asuint(rdx_out.x);
