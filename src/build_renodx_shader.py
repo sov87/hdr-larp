@@ -1,5 +1,6 @@
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,25 @@ def fnv1a64(data: bytes) -> int:
     return h
 
 
+def load_shader_metadata(path: str, size_name: str, hash_name: str):
+    if os.path.isfile(path):
+        data = open(path, "rb").read()
+        return len(data), fnv1a64(data)
+
+    if not os.path.isfile(OUT_HDR):
+        raise FileNotFoundError(f"Missing original shader binary: {path}")
+
+    with open(OUT_HDR, "r", encoding="utf-8") as f:
+        header = f.read()
+    size_match = re.search(rf"static constexpr size_t\s+{size_name}\s*=\s*(\d+)u;", header)
+    hash_match = re.search(rf"static constexpr uint64_t\s+{hash_name}\s*=\s*0x([0-9A-Fa-f]+)ULL;", header)
+    if not size_match or not hash_match:
+        raise FileNotFoundError(f"Missing original shader binary and metadata in {OUT_HDR}: {path}")
+
+    print(f"Using existing embedded metadata for missing original shader: {os.path.basename(path)}")
+    return int(size_match.group(1)), int(hash_match.group(1), 16)
+
+
 with open(ORIG_HLSL, "r", encoding="utf-8") as f:
     base_src = f.read()
 
@@ -43,9 +63,10 @@ RENODX_CBUFFER_AND_FUNCS = r"""
 // ============================================================================
 // RenoDX v1.1.0 Pre-UI Linear AP1 HDR Tonemapper & OKLab Grading (b13, space50)
 // ============================================================================
+#include "test35.hlsl"
 cbuffer RenoDXConfig : register(b13, space50)
 {
-    float rdx_tone_map_type;        // [0] 0=Vanilla+, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard, 5=Neutwo, 6=ExpRolloff
+    float rdx_tone_map_type;        // [0] 0=Vanilla+, 1=RenoDRT, 2=ACES, 3=DICE, 4=Reinhard, 5=Neutwo, 6=ExpRolloff, 7=PsychoV35
     float rdx_peak_nits;            // [1] Target display peak brightness (nits)
     float rdx_game_nits;            // [2] Game paper white brightness (nits, ref 203)
     uint  rdx_heap_view_slot;       // [3] Host larp heap_view_slot (e.g. 606783; auto-detected from DXIL)
@@ -65,6 +86,16 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_white_clip;           // [17] White clip in paper-white multiples (<= 0 = auto)
     float rdx_shoulder_start;       // [18] Shoulder start fraction of peak (<= 0 = curve default)
     float rdx_ui_flags;             // [19] 6c94/886e: >0.5=cb1 sync; PS_Composite: bit0=NoGrad, bit1=NoOverlay, bit2=NoVig
+    float rdx_psychov_cone_response_exponent; // [20]
+    float rdx_psychov_adaptive_anchor;        // [21]
+    float rdx_psychov_background_anchor;      // [22]
+    float rdx_psychov_gamut_compression;      // [23]
+    float rdx_psychov_target_gamut;           // [24] 0=BT.709, 1=BT.2020
+    float rdx_psychov_compression;            // [25] 0=automatic
+    float rdx_psychov_human_gamut_conditioning; // [26]
+    float rdx_psychov_gamut_fill;             // [27]
+    float rdx_psychov_fit_mode;               // [28] 0..4
+    float rdx_psychov_fit_power;              // [29] 0=exact
 };
 
 static const float3 RDX_AP1_LUMA = float3(0.272228718f, 0.674081683f, 0.0536895208f);
@@ -156,6 +187,35 @@ float3 rdx_clamp_ap1_gamut(float3 c, float peak)
         c = lerp(float3(y, y, y), c, t);
     }
     return clamp(c, 0.0f, peak);
+}
+
+float3 rdx_tonemap_psychov35(float3 scene_bt709, float peak)
+{
+    float3 mapped_bt709 = renodx::tonemap::psychov::psychotm_test35(
+        scene_bt709, peak,
+        rdx_exposure, rdx_highlights, rdx_shadows, rdx_contrast, rdx_saturation, 1.0f, 100.0f,
+        1.0f, 1.0f, 0, rdx_psychov_cone_response_exponent,
+        float3(rdx_psychov_adaptive_anchor, rdx_psychov_adaptive_anchor, rdx_psychov_adaptive_anchor),
+        float3(rdx_psychov_background_anchor, rdx_psychov_background_anchor, rdx_psychov_background_anchor),
+        rdx_psychov_gamut_compression, (int)round(rdx_psychov_target_gamut), 1.0f,
+        rdx_psychov_compression, renodx::tonemap::psychov::PSYCHO35_SOURCE_BOUNDARY_BT709,
+        rdx_psychov_human_gamut_conditioning > 0.5f,
+        rdx_psychov_gamut_fill > 0.5f,
+        (int)round(rdx_psychov_fit_mode), rdx_psychov_fit_power);
+
+    if (rdx_flare > 0.001f)
+    {
+        float y = dot(mapped_bt709, float3(0.2126f, 0.7152f, 0.0722f));
+        if (y > 1e-6f)
+        {
+            float k = rdx_flare * 0.005f;
+            mapped_bt709 *= y / (y + k);
+        }
+    }
+
+    float3 mapped_ap1 = mul(renodx::color::BT709_TO_AP1_MAT, mapped_bt709);
+    // PsychoV35 fits to BT.2020; preserve signed AP1 for the output encoder.
+    return mapped_ap1;
 }
 
 // Perceptual OKLab saturation scaling (constant perceptual hue, smooth gamut safety)
@@ -781,19 +841,36 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool, has_noi
             assert old in src, f"B+96 anchor not found: {old}"
             src = src.replace(old, new, 1)
 
-    # 6. Pre-tonemap RenoDX v1.1 tone mapping & OKLab grading inside HDR LUT path
+    # 6. Replace the final CES/ACES LUT with PsychoV35 when selected; retain other mapper paths
     anchor2 = """        float4 _3404 = heap_tex3d(min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_232), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_233), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_234), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376)), 0.0f);
         _3412 = asuint(_3404.x);
         _3413 = asuint(_3404.y);
         _3414 = asuint(_3404.z);"""
     assert anchor2 in src, "anchor2 not found"
 
-    replacement2 = """        uint rdx_lut_slot = min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u);
-        float4 _3404 = heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_232), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_233), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_234), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376)), 0.0f);
-        float3 rdx_out = _3404.xyz;
-        if (rdx_flags > 0.5f && rdx_is_hdr)
+    replacement2 = """        int rdx_tm = (int)round(rdx_tone_map_type);
+        float3 rdx_out;
+        if (rdx_flags > 0.5f && rdx_is_hdr && rdx_tm == 7)
         {
-            int rdx_tm = (int)round(rdx_tone_map_type);
+            // Blend the signal entering LUT1 with the fully graded QuasiLog decode.
+            float3 rdx_ungraded_bt709 = float3(asfloat(_3087), asfloat(_3086), asfloat(_3088));
+            float3 rdx_scene_bt709 = float3(
+                0.18f * exp2(_232),
+                0.18f * exp2(_233),
+                0.18f * exp2(_234)) - 0.00310505204834044f;
+            rdx_scene_bt709 = lerp(rdx_ungraded_bt709, rdx_scene_bt709, saturate(rdx_color_grade_strength));
+            float rdx_eff_peak = max(rdx_peak_nits, 100.0f);
+            float rdx_eff_game = clamp(rdx_game_nits, 50.0f, rdx_eff_peak);
+            float rdx_peak_ratio = max(rdx_eff_peak / rdx_eff_game, 1.0f);
+            rdx_out = rdx_tonemap_psychov35(rdx_scene_bt709, rdx_peak_ratio) * rdx_eff_game;
+        }
+        else
+        {
+            uint rdx_lut_slot = min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u);
+            float4 _3404 = heap_tex3d(rdx_lut_slot).SampleLevel(_13, float3(mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_232), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_233), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_234), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376)), 0.0f);
+            rdx_out = _3404.xyz;
+            if (rdx_flags > 0.5f && rdx_is_hdr)
+            {
             const float rdx_units_per_nit = 1.0f;
 
             float rdx_eff_peak = max(rdx_peak_nits, 100.0f);
@@ -907,10 +984,13 @@ def build_composite_variant(has_dm: bool, has_nmb: bool, has_mlut: bool, has_noi
                     rdx_mapped = rdx_tonemap_reinhard(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
                 else if (rdx_tm == 5)
                     rdx_mapped = rdx_tonemap_neutwo(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
+                else if (rdx_tm == 6)
+                    rdx_mapped = rdx_tonemap_exprolloff(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
                 else
                     rdx_mapped = rdx_tonemap_exprolloff(rdx_scene, rdx_peak_ratio, rdx_blowout, rdx_hue_correction);
 
                 rdx_out = rdx_mapped * rdx_pw_units;
+            }
             }
         }
         _3412 = asuint(rdx_out.x);
@@ -977,6 +1057,16 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_white_clip;
     float rdx_shoulder_start;
     float rdx_ui_flags;
+    float rdx_psychov_cone_response_exponent;
+    float rdx_psychov_adaptive_anchor;
+    float rdx_psychov_background_anchor;
+    float rdx_psychov_gamut_compression;
+    float rdx_psychov_target_gamut;
+    float rdx_psychov_compression;
+    float rdx_psychov_human_gamut_conditioning;
+    float rdx_psychov_gamut_fill;
+    float rdx_psychov_fit_mode;
+    float rdx_psychov_fit_power;
 };
 
 struct PSInput
@@ -1047,23 +1137,26 @@ float4 main(PSInput input) : SV_Target0
     uint do_d65    = cb0.Load(safe_raw_off(cb0_base, 92u));
 
     // Linear calibration transform:
-    // Sanitize src.rgb to prevent NaN or FP16 +Inf (e.g. during gain->0 fades) from flashing 10,000 nits.
+    // Sanitize NaN and values outside the representable FP16 range.
     float3 src_rgb = float3(
-        isnan(src.r) ? 0.0f : min(src.r, 65504.0f),
-        isnan(src.g) ? 0.0f : min(src.g, 65504.0f),
-        isnan(src.b) ? 0.0f : min(src.b, 65504.0f)
+        isnan(src.r) ? 0.0f : clamp(src.r, -65504.0f, 65504.0f),
+        isnan(src.g) ? 0.0f : clamp(src.g, -65504.0f, 65504.0f),
+        isnan(src.b) ? 0.0f : clamp(src.b, -65504.0f, 65504.0f)
     );
+    bool preserve_signed_ap1 = (xfer_mode >= 2u) && (rdx_flags > 0.5f) &&
+                               ((int)round(rdx_tone_map_type) == 7);
     // When both 6c948c6e and 886e627b are hooked in HDR mode (rdx_ui_flags > 0.5),
     // bypass cb1 black_pt (0.04 nits) & integer-truncated contrast_s while preserving gain (fades).
     float3 c;
     if ((xfer_mode >= 2u) && (rdx_flags > 0.5f) && (rdx_ui_flags > 0.5f))
     {
-        c = max(gain * src_rgb, 0.0f);
+        c = gain * src_rgb;
     }
     else
     {
-        c = max(mad(contrast_s, mad(gain, src_rgb, -black_pt), black_pt), 0.0f);
+        c = mad(contrast_s, mad(gain, src_rgb, -black_pt), black_pt);
     }
+    if (!preserve_signed_ap1) c = max(c, 0.0f);
 
     // 4. Bypass downstream Reinhard highlight shoulder in HDR modes whenever RenoDX is active
     //    (including Vanilla+ tm==0, eliminating the 600-nit double shoulder).
@@ -1147,7 +1240,8 @@ float4 main(PSInput input) : SV_Target0
         float lo  = asfloat(cb0.Load(safe_raw_off(cb0_base, 72u)));
         float hi  = asfloat(cb0.Load(safe_raw_off(cb0_base, 76u)));
 
-        float3 sc = max(mad(out_rgb, hi - lo, lo), 0.0f);
+        float3 sc = mad(out_rgb, hi - lo, lo);
+        if (!preserve_signed_ap1) sc = max(sc, 0.0f);
         float3 sc_xyz = float3(
             s00 * sc.r + s01 * sc.g + s02 * sc.b,
             s10 * sc.r + s11 * sc.g + s12 * sc.b,
@@ -1238,6 +1332,16 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_white_clip;
     float rdx_shoulder_start;
     float rdx_ui_flags;
+    float rdx_psychov_cone_response_exponent;
+    float rdx_psychov_adaptive_anchor;
+    float rdx_psychov_background_anchor;
+    float rdx_psychov_gamut_compression;
+    float rdx_psychov_target_gamut;
+    float rdx_psychov_compression;
+    float rdx_psychov_human_gamut_conditioning;
+    float rdx_psychov_gamut_fill;
+    float rdx_psychov_fit_mode;
+    float rdx_psychov_fit_power;
 };
 
 struct PSInput
@@ -1372,7 +1476,7 @@ def compile_hlsl(hlsl_text: str, name: str) -> bytes:
     out_dxil = os.path.join(BASE, "hdr_shaders", f"{name}.pixel.dxil")
     with open(out_hlsl, "w", encoding="utf-8") as f:
         f.write(hlsl_text)
-    cmd = [DXC, "-T", "ps_6_6", "-E", "main", "-O3", "-Fo", out_dxil, out_hlsl]
+    cmd = [DXC, "-enable-16bit-types", "-T", "ps_6_6", "-E", "main", "-O3", "-Fo", out_dxil, out_hlsl]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         print(f"DXC FAILED for {name}:")
@@ -1408,25 +1512,22 @@ for sym, fname, has_dm, has_nmb, has_mlut, has_noise in variants:
 compiled["kRenoDxPq6c94"] = compile_hlsl(PQ_6C94_HLSL, "6c948c6e56430fb7_renodx")
 compiled["kRenoDxUi886e"] = compile_hlsl(UI_886E_HLSL, "886e627be0526323_renodx")
 
-orig_7c64 = open(ORIG_7C64_DXIL, "rb").read()
-orig_6c94 = open(ORIG_6C94_DXIL, "rb").read()
-orig_886e = open(ORIG_886E_DXIL, "rb").read()
-h_7c64 = fnv1a64(orig_7c64)
-h_6c94 = fnv1a64(orig_6c94)
-h_886e = fnv1a64(orig_886e)
-print(f"Original 7c649c422f6208e4.pixel.dxil: {len(orig_7c64)} bytes, FNV1a64 = 0x{h_7c64:016X}")
-print(f"Original 6c948c6e56430fb7_t0.cso:     {len(orig_6c94)} bytes, FNV1a64 = 0x{h_6c94:016X}")
-print(f"Original 886e627be0526323_t0.cso:     {len(orig_886e)} bytes, FNV1a64 = 0x{h_886e:016X}")
+orig_7c64_size, h_7c64 = load_shader_metadata(ORIG_7C64_DXIL, "kOrig7c64Size", "kOrig7c64Hash")
+orig_6c94_size, h_6c94 = load_shader_metadata(ORIG_6C94_DXIL, "kOrig6c94Size", "kOrig6c94Hash")
+orig_886e_size, h_886e = load_shader_metadata(ORIG_886E_DXIL, "kOrig886eSize", "kOrig886eHash")
+print(f"Original 7c649c422f6208e4.pixel.dxil: {orig_7c64_size} bytes, FNV1a64 = 0x{h_7c64:016X}")
+print(f"Original 6c948c6e56430fb7_t0.cso:     {orig_6c94_size} bytes, FNV1a64 = 0x{h_6c94:016X}")
+print(f"Original 886e627be0526323_t0.cso:     {orig_886e_size} bytes, FNV1a64 = 0x{h_886e:016X}")
 
 with open(OUT_HDR, "w", encoding="utf-8") as f:
     f.write("#pragma once\n#include <cstddef>\n#include <cstdint>\n\n")
     f.write("// Shader match targets (v1.1.0): all 12 PS_Composite* variants (Plain/Noise/MLUT x DM/NMB),\n")
     f.write("// final PQ output shader 6c948c6e56430fb7, and HDR UI compositing shader 886e627be0526323.\n")
-    f.write(f"static constexpr size_t   kOrig7c64Size = {len(orig_7c64)}u;\n")
+    f.write(f"static constexpr size_t   kOrig7c64Size = {orig_7c64_size}u;\n")
     f.write(f"static constexpr uint64_t kOrig7c64Hash = 0x{h_7c64:016X}ULL;\n")
-    f.write(f"static constexpr size_t   kOrig6c94Size = {len(orig_6c94)}u;\n")
+    f.write(f"static constexpr size_t   kOrig6c94Size = {orig_6c94_size}u;\n")
     f.write(f"static constexpr uint64_t kOrig6c94Hash = 0x{h_6c94:016X}ULL;\n")
-    f.write(f"static constexpr size_t   kOrig886eSize = {len(orig_886e)}u;\n")
+    f.write(f"static constexpr size_t   kOrig886eSize = {orig_886e_size}u;\n")
     f.write(f"static constexpr uint64_t kOrig886eHash = 0x{h_886e:016X}ULL;\n\n")
     f.write("// Exact ISG1/OSG1 chunk hashes unique to PS_Composite* (0 false positives across shader caches)\n")
     f.write("static constexpr uint64_t kCompIsg1Hash    = 0x4D236D99DDA01890ULL; // larp-shader translated\n")
@@ -1446,11 +1547,11 @@ with open(OUT_HDR, "w", encoding="utf-8") as f:
     f.write("    uint64_t hash;\n")
     f.write("};\n\n")
     f.write("static constexpr KnownPqShader kKnownPqShaders[] = {\n")
-    f.write(f"    {{ {len(orig_6c94):5d}u, 0x{h_6c94:016X}ULL }}, // larp-dilih 6c948c6e56430fb7\n")
+    f.write(f"    {{ {orig_6c94_size:5d}u, 0x{h_6c94:016X}ULL }}, // larp-dilih 6c948c6e56430fb7\n")
     f.write("    { 11027u, 0x0017EF1B31D6A59AULL }, // standard larp / cnf 6c948c6e56430fb7\n")
     f.write("};\n\n")
     f.write("static constexpr KnownPqShader kKnownUiShaders[] = {\n")
-    f.write(f"    {{ {len(orig_886e):5d}u, 0x{h_886e:016X}ULL }}, // larp-dilih 1.2.2 886e627be0526323\n")
+    f.write(f"    {{ {orig_886e_size:5d}u, 0x{h_886e:016X}ULL }}, // larp-dilih 1.2.2 886e627be0526323\n")
     f.write("    {  7278u, 0x768F2663D03D87A6ULL }, // larp-dilih 1.2.3 886e627be0526323\n")
     f.write("};\n\n")
     f.write("// Variant flags: bit 0 = DM (+960), bit 1 = NMB (+320), bit 2 = MaskedLUTs (6 extra 3D LUTs), bit 3 = Noise (+608)\n")
@@ -1460,7 +1561,7 @@ with open(OUT_HDR, "w", encoding="utf-8") as f:
     f.write("    uint8_t  variant_flags;\n")
     f.write("};\n\n")
     f.write("static constexpr KnownCompositeShader kKnownCompositeShaders[] = {\n")
-    f.write(f"    {{ {len(orig_7c64):5d}u, 0x{h_7c64:016X}ULL,  0u }}, // shader-replace 7c649c422f6208e4\n")
+    f.write(f"    {{ {orig_7c64_size:5d}u, 0x{h_7c64:016X}ULL,  0u }}, // shader-replace 7c649c422f6208e4\n")
     f.write("    // larp-dilih translated PS_Composite* (12 variants)\n")
     f.write("    { 25860u, 0x7E1966883138E414ULL,  0u }, // Plain\n")
     f.write("    { 25864u, 0x6260A027514EBE50ULL,  1u }, // DM\n")

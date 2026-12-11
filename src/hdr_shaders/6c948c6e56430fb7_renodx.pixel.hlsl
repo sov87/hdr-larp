@@ -26,6 +26,16 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_white_clip;
     float rdx_shoulder_start;
     float rdx_ui_flags;
+    float rdx_psychov_cone_response_exponent;
+    float rdx_psychov_adaptive_anchor;
+    float rdx_psychov_background_anchor;
+    float rdx_psychov_gamut_compression;
+    float rdx_psychov_target_gamut;
+    float rdx_psychov_compression;
+    float rdx_psychov_human_gamut_conditioning;
+    float rdx_psychov_gamut_fill;
+    float rdx_psychov_fit_mode;
+    float rdx_psychov_fit_power;
 };
 
 struct PSInput
@@ -96,23 +106,26 @@ float4 main(PSInput input) : SV_Target0
     uint do_d65    = cb0.Load(safe_raw_off(cb0_base, 92u));
 
     // Linear calibration transform:
-    // Sanitize src.rgb to prevent NaN or FP16 +Inf (e.g. during gain->0 fades) from flashing 10,000 nits.
+    // Sanitize NaN and values outside the representable FP16 range.
     float3 src_rgb = float3(
-        isnan(src.r) ? 0.0f : min(src.r, 65504.0f),
-        isnan(src.g) ? 0.0f : min(src.g, 65504.0f),
-        isnan(src.b) ? 0.0f : min(src.b, 65504.0f)
+        isnan(src.r) ? 0.0f : clamp(src.r, -65504.0f, 65504.0f),
+        isnan(src.g) ? 0.0f : clamp(src.g, -65504.0f, 65504.0f),
+        isnan(src.b) ? 0.0f : clamp(src.b, -65504.0f, 65504.0f)
     );
+    bool preserve_signed_ap1 = (xfer_mode >= 2u) && (rdx_flags > 0.5f) &&
+                               ((int)round(rdx_tone_map_type) == 7);
     // When both 6c948c6e and 886e627b are hooked in HDR mode (rdx_ui_flags > 0.5),
     // bypass cb1 black_pt (0.04 nits) & integer-truncated contrast_s while preserving gain (fades).
     float3 c;
     if ((xfer_mode >= 2u) && (rdx_flags > 0.5f) && (rdx_ui_flags > 0.5f))
     {
-        c = max(gain * src_rgb, 0.0f);
+        c = gain * src_rgb;
     }
     else
     {
-        c = max(mad(contrast_s, mad(gain, src_rgb, -black_pt), black_pt), 0.0f);
+        c = mad(contrast_s, mad(gain, src_rgb, -black_pt), black_pt);
     }
+    if (!preserve_signed_ap1) c = max(c, 0.0f);
 
     // 4. Bypass downstream Reinhard highlight shoulder in HDR modes whenever RenoDX is active
     //    (including Vanilla+ tm==0, eliminating the 600-nit double shoulder).
@@ -196,7 +209,8 @@ float4 main(PSInput input) : SV_Target0
         float lo  = asfloat(cb0.Load(safe_raw_off(cb0_base, 72u)));
         float hi  = asfloat(cb0.Load(safe_raw_off(cb0_base, 76u)));
 
-        float3 sc = max(mad(out_rgb, hi - lo, lo), 0.0f);
+        float3 sc = mad(out_rgb, hi - lo, lo);
+        if (!preserve_signed_ap1) sc = max(sc, 0.0f);
         float3 sc_xyz = float3(
             s00 * sc.r + s01 * sc.g + s02 * sc.b,
             s10 * sc.r + s11 * sc.g + s12 * sc.b,

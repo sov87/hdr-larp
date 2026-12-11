@@ -25,6 +25,16 @@ cbuffer RenoDXConfig : register(b13, space50)
     float rdx_white_clip;
     float rdx_shoulder_start;
     float rdx_ui_flags;
+    float rdx_psychov_cone_response_exponent;
+    float rdx_psychov_adaptive_anchor;
+    float rdx_psychov_background_anchor;
+    float rdx_psychov_gamut_compression;
+    float rdx_psychov_target_gamut;
+    float rdx_psychov_compression;
+    float rdx_psychov_human_gamut_conditioning;
+    float rdx_psychov_gamut_fill;
+    float rdx_psychov_fit_mode;
+    float rdx_psychov_fit_power;
 };
 
 struct PSInput

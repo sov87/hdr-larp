@@ -79,6 +79,10 @@ The pre-UI HDR tone-mapping workflow, RenoDRT/ACES/DICE/Reinhard calibration
 pipeline, and grading parameter conventions used in `hdr-larp` are inspired by
 and credited to the RenoDX project.
 
+The PsychoV35 `test35.hlsl` shader and its required RenoDX color/math helper
+shaders are included in `src/hdr_shaders/`. They are licensed under the MIT
+License. Copyright (c) 2026 Carlos Lopez.
+
 -------------------------------------------------------------------------------
 4. `larp` & `DropItLikeItsHot` (`src/hdr_shaders/7c649c422f6208e4.pixel.hlsl`)
 -------------------------------------------------------------------------------
