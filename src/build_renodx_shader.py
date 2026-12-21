@@ -1666,6 +1666,384 @@ def transform_ui_abi(src: str, abi: str) -> str:
     return src
 
 
+def transform_composite_vodka(src: str, has_dm: bool, has_nmb: bool, has_mlut: bool, has_noise: bool) -> str:
+    """Transform a Classic PS_Composite HLSL shader to Vodka 0.8+ Promoted space1/space2 ABI."""
+    # Exact Vodka promoted space2 register layout (verified 12/12 against Vodka 0.8.1 DXILs):
+    # t0..t5 are fixed; t6..tN are remaining Table B textures in ascending byte-offset order.
+    tex_decls = [
+        "Texture2DArray<float4> vk_a672 : register(t0, space2);",
+        "Texture2D<float4>      vk_b128 : register(t1, space2);",
+        "Texture1D<float4>      vk_b704 : register(t2, space2);",
+        "Texture1D<float4>      vk_b448 : register(t3, space2);",
+        "Buffer<float4>         vk_b0   : register(t4, space2);",
+        "Buffer<float4>         vk_b32  : register(t5, space2);",
+    ]
+    b_entries = [
+        (192,  "Texture3D<float4>", True),
+        (224,  "Texture2D<float4>", has_mlut),
+        (256,  "Texture2D<float4>", True),
+        (320,  "Texture2D<float4>", has_nmb),
+        (352,  "Texture2D<float4>", has_mlut),
+        (384,  "Texture3D<float4>", has_mlut),
+        (416,  "Texture2D<float4>", has_mlut),
+        (480,  "Texture3D<float4>", has_mlut),
+        (512,  "Texture3D<float4>", has_mlut),
+        (576,  "Texture3D<float4>", True),
+        (608,  "Texture2D<float4>", has_noise or has_mlut),
+        (640,  "Texture3D<float4>", has_mlut),
+        (768,  "Texture3D<float4>", True),
+        (864,  "Texture3D<float4>", has_mlut),
+        (928,  "Texture2D<float4>", True),
+        (960,  "Texture2D<float4>", has_dm),
+        (992,  "Texture3D<float4>", True),
+        (1024, "Texture2D<float4>", True),
+        (1056, "Texture2D<float4>", True),
+        (1088, "Texture3D<float4>", has_mlut),
+        (1120, "Texture2D<float4>", True),
+        (1152, "Texture2D<float4>", True),
+        (1184, "Texture3D<float4>", True),
+        (1216, "Texture2D<float4>", True),
+        (1248, "Texture2D<float4>", True),
+    ]
+    reg_idx = 6
+    b_syms = {}
+    for off, hlsl_ty, active in b_entries:
+        if active:
+            sym = f"vk_b{off}"
+            b_syms[off] = sym
+            tex_decls.append(f"{hlsl_ty:22s} {sym:8s}: register(t{reg_idx}, space2);")
+            reg_idx += 1
+
+    vk_header = (
+        "cbuffer UserData : register(b0, space0) { uint4 ud[3]; };\n"
+        "cbuffer VkCB4    : register(b128, space1) { uint4 vk_cb4[4096]; };\n"
+        "cbuffer VkCB4018 : register(b129, space1) { uint4 vk_cb4018[4096]; };\n"
+        "cbuffer VkCB2659 : register(b130, space1) { uint4 vk_cb2659[4096]; };\n"
+        "ByteAddressBuffer vk_raw_b96  : register(t128, space1);\n"
+        "ByteAddressBuffer vk_raw_a192 : register(t129, space1);\n"
+        "ByteAddressBuffer vk_raw_a128 : register(t130, space1);\n"
+        + "\n".join(tex_decls)
+    )
+    if has_mlut:
+        vk_header += (
+            "\nfloat3 vk_sample_mlut(uint idx, SamplerState s, float3 uvw) {\n"
+            "    if (idx == 0u) return vk_b640.SampleLevel(s, uvw, 0.0f).xyz;\n"
+            "    if (idx == 1u) return vk_b512.SampleLevel(s, uvw, 0.0f).xyz;\n"
+            "    if (idx == 2u) return vk_b1088.SampleLevel(s, uvw, 0.0f).xyz;\n"
+            "    if (idx == 3u) return vk_b384.SampleLevel(s, uvw, 0.0f).xyz;\n"
+            "    if (idx == 4u) return vk_b864.SampleLevel(s, uvw, 0.0f).xyz;\n"
+            "    return vk_b480.SampleLevel(s, uvw, 0.0f).xyz;\n"
+            "}"
+        )
+
+    ud_line = "cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)"
+    assert ud_line in src
+    src = src.replace(ud_line, vk_header, 1)
+    src = src.replace("ByteAddressBuffer _9 : register(t252, space1);    // the tables' lists of view slots\n", "", 1)
+    src = src.replace("ByteAddressBuffer _10 : register(t253, space1);   // per slot, the raw view's shift\n", "", 1)
+
+    # Remove dynamic ResourceDescriptorHeap helper functions & redefine CB4/CB1 macros
+    src = re.sub(
+        r"ByteAddressBuffer heap_bab\(uint i\).*?Texture2DArray<float4> heap_tex2darr\(uint i\)[^\n]+\n",
+        "#define CB4(byte_off) asfloat(vk_cb4[uint(byte_off) >> 4u])\n"
+        "#define CB1(byte_off) asfloat(vk_cb4[uint(byte_off) >> 4u][(uint(byte_off) >> 2u) & 3u])\n",
+        src,
+        count=1,
+        flags=re.S,
+    )
+    src = src.replace("cb.Load(min(cb_base + 1040u, 2147483584u))", "vk_cb4[65].x")
+
+    # Replace top-of-frag_main table setup + CB4/4018/2659 setup with Vodka shift word
+    old_top = (
+        "    uint4 _498 = ud[2];\n"
+        "    uint rdx_hv_slot = (rdx_heap_view_slot > 0u) ? rdx_heap_view_slot : 606783u;\n"
+        "    uint _499 = _498.y;\n"
+        "    uint _502 = ((_499 >> 5u) << 2u);\n"
+        "    uint _515 = _498.x;\n"
+        "    uint _523 = (((_499 + 128u) >> 5u) << 2u);\n"
+        "    uint _527 = (((_515 + 672u) >> 5u) << 2u);\n"
+        "    uint _531 = (((_515 + 192u) >> 5u) << 2u);\n"
+        "    // Table B +0x540: the constant view the program reads its constants from (console s[52:55], 0x70).\n"
+        "    uint cb_word = _9.Load(((_499 + 1344u) >> 5u) << 2u);\n"
+        "    bool cb_hi = (cb_word >> 31u) != 0u;\n"
+        "    uint cb_base = cb_hi ? (cb_word << 4u) : 0u;\n"
+        "    uint cb_slot = cb_hi ? rdx_hv_slot : min(cb_word, 999999u);\n"
+        "    ByteAddressBuffer cb = heap_bab(cb_slot);\n"
+        "    // The list words read at more than one place, each once here, where every use is dominated:\n"
+        "    // table A +0xc0 (console 0xb00, 0x155c), A +0x2a0 (0xb5c, 0x1590), B +0x500 (0x1360, 0x1580).\n"
+        "    uint _2561 = _9.Load(_531);\n"
+        "    uint _2680 = min(_9.Load(_527), 999999u);\n"
+        "    uint _4012 = _9.Load(((_499 + 1280u) >> 5u) << 2u);\n"
+        "    bool _4014 = (_4012 >> 31u) != 0u;\n"
+        "    uint _4016 = _4014 ? (_4012 << 4u) : 0u;\n"
+        "    uint _4018 = _4014 ? rdx_hv_slot : min(_4012, 999999u);\n"
+        "    bool rdx_is_hdr = (asuint(asfloat(heap_bab(_4018).Load4(min(_4016, 2147483584u))).w) != 0u);"
+    )
+    new_top = (
+        "    uint vk_sh_w = ud[2u + ud[2].z].w;\n"
+        "    bool rdx_is_hdr = (vk_cb4018[0].w != 0u);"
+    )
+    assert old_top in src, "vodka old_top anchor missing"
+    src = src.replace(old_top, new_top, 1)
+
+    # Replace remaining _4018 & _2659 CBV loads
+    src = src.replace("asfloat(heap_bab(_4018).Load4(min(_4016 + 32u, 2147483584u)))", "asfloat(vk_cb4018[2])")
+    src = src.replace("asfloat(heap_bab(_4018).Load4(min(_4016 + 48u, 2147483584u)).xyz)", "asfloat(vk_cb4018[3].xyz)")
+    src = src.replace("asuint(asfloat(heap_bab(_4018).Load4(min(_4016, 2147483584u))).w) == 0u", "(vk_cb4018[0].w == 0u)")
+    old_2659 = (
+        "        uint _2653 = _9.Load(((_499 + 1312u) >> 5u) << 2u);\n"
+        "        bool _2655 = (_2653 >> 31u) != 0u;\n"
+        "        uint _2659 = _2655 ? rdx_hv_slot : min(_2653, 999999u);\n"
+        "        uint _2663 = min(((_2655 ? (_2653 << 4u) : 0u) + 64u), 2147483584u) >> 2u;\n"
+        "        float2 _2670 = asfloat(heap_bab(_2659).Load4(_2663 * 4).xy);"
+    )
+    assert old_2659 in src, "vodka _2659 anchor missing"
+    src = src.replace(old_2659, "        float2 _2670 = asfloat(vk_cb2659[4].xy);", 1)
+
+    # Replace raw buffer loads: A+128 (t130), A+192 (t129), B+96 (t128)
+    old_a128 = (
+        "    uint _1377 = _9.Load(((_515 + 128u) >> 5u) << 2u);\n"
+        "    bool rdx_a128_hi = (_1377 >> 31u) != 0u;\n"
+        "    uint _1378 = rdx_a128_hi ? rdx_hv_slot : min(_1377, 999999u);\n"
+        "    uint rdx_a128_off = min(rdx_a128_hi ? (_1377 << 4u) : _10.Load(min(_1377, 2097151u) << 2u), 2147483584u);\n"
+        "    float _1392 = asfloat(heap_bab(_1378).Load(rdx_a128_off));"
+    )
+    assert old_a128 in src, "vodka a128 anchor missing"
+    src = src.replace(old_a128, "    float _1392 = asfloat(vk_raw_a128.Load((vk_sh_w >> 2u) & 12u));", 1)
+
+    old_a192 = (
+        "    bool rdx_a192_hi = (_2561 >> 31u) != 0u;\n"
+        "    uint rdx_a192_slot = rdx_a192_hi ? rdx_hv_slot : min(_2561, 999999u);\n"
+        "    uint rdx_a192_base = rdx_a192_hi ? (_2561 << 4u) : _10.Load(min(_2561, 2097151u) << 2u);\n"
+        "    uint _2673 = heap_bab(rdx_a192_slot).Load(rdx_safe_raw_off(rdx_a192_base, 1520u)) & 31u;"
+    )
+    assert old_a192 in src, "vodka a192 anchor missing"
+    src = src.replace(old_a192, "    uint _2673 = vk_raw_a192.Load(1520u + (vk_sh_w & 12u)) & 31u;", 1)
+
+    old_b96_hdr = (
+        "        uint _3095 = (((_499 + 96u) >> 5u) << 2u);\n"
+        "        uint _3100 = _9.Load(_3095);\n"
+        "        bool rdx_b96_hi = (_3100 >> 31u) != 0u;\n"
+        "        uint _3101 = rdx_b96_hi ? rdx_hv_slot : min(_3100, 999999u);"
+    )
+    assert old_b96_hdr in src, "vodka b96 header missing"
+    src = src.replace(old_b96_hdr, "        uint _3207 = (vk_sh_w & 3u) << 2u;", 1)
+    src = src.replace("        uint _3207 = rdx_b96_hi ? (_3100 << 4u) : _10.Load(min(_3100, 2097151u) << 2u);\n", "")
+    src = src.replace("        ByteAddressBuffer rdx_ml_cb = heap_bab(_3101);\n", "")
+    src = src.replace("rdx_ml_cb.", "vk_raw_b96.")
+    src = src.replace("heap_bab(_3101).", "vk_raw_b96.")
+
+    # Replace fixed t0..t5 space2 resources
+    src = src.replace("    uint _2680 = min(_9.Load(_527), 999999u);\n", "")
+    src = src.replace("heap_tex2darr(_2680)", "vk_a672")
+    src = src.replace("    uint _776 = min(_9.Load(_523), 999999u);\n", "")
+    src = src.replace("heap_tex2d(_776)", "vk_b128")
+    src = src.replace("        uint _1707 = (((_499 + 448u) >> 5u) << 2u);\n", "")
+    src = src.replace("        uint t1c0 = 0u;\n", "")
+    src = src.replace("                t1c0 = min(_9.Load(_1707), 999999u);\n", "")
+    src = src.replace("heap_tex1d(t1c0)", "vk_b448")
+    src = src.replace("            uint _2875 = (((_499 + 704u) >> 5u) << 2u);\n", "")
+    src = src.replace("            uint t2c0 = min(_9.Load(_2875), 999999u);\n", "")
+    src = src.replace("heap_tex1d(t2c0)", "vk_b704")
+    src = src.replace("heap_buf(min(_9.Load(_502), 999999u))", "vk_b0")
+    src = src.replace("        uint _2345 = min(_9.Load(((_499 + 32u) >> 5u) << 2u), 999999u);\n", "")
+    src = src.replace("heap_buf(_2345)", "vk_b32")
+
+    # Skip B+160 post-tonemap vignette LUT (stripped in Vodka vignette=off; avoids extra tN mismatch)
+    src = src.replace(
+        "heap_tex1d(min(_9.Load(((_499 + 160u) >> 5u) << 2u), 999999u)).Sample(_13, saturate(((_3553 == 0.0f) || (_3522 == 0.0f)) ? 0.0f : _245))",
+        "float4(0.0f, 0.0f, 0.0f, 0.0f)",
+        1,
+    )
+
+    # Replace LUT2 slot var and MLUT loop sample
+    src = src.replace("            uint rdx_lut_slot = min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u);\n", "")
+    src = src.replace("heap_tex3d(rdx_lut_slot)", "vk_b992")
+    if has_mlut:
+        src = src.replace("            const uint ml_lut_offs[6] = { 640u, 512u, 1088u, 384u, 864u, 480u };\n", "")
+        src = src.replace(
+            "heap_tex3d(min(_9.Load(((_499 + ml_lut_offs[ml_i]) >> 5u) << 2u), 999999u)).SampleLevel(_13, mad(0.96969699859619140625f, ml_c, 0.01515151560306549072265625f), 0.0f).xyz",
+            "vk_sample_mlut(ml_i, _13, mad(0.96969699859619140625f, ml_c, 0.01515151560306549072265625f))",
+            1,
+        )
+
+    # Replace all remaining heap_tex2d/3d(min(_9.Load(((_499 + OFFu) >> 5u) << 2u), 999999u))
+    def repl_b_tex(m):
+        off = int(m.group(1))
+        assert off in b_syms, f"unmapped Vodka B+{off} texture"
+        return b_syms[off]
+
+    src = re.sub(
+        r"heap_tex[23]d\(min\(_9\.Load\(\(\(_499 \+ (\d+)u\) >> 5u\) << 2u\), 999999u\)\)",
+        repl_b_tex,
+        src,
+    )
+    assert "_9." not in src and "_10." not in src and "heap_bab" not in src and "heap_buf" not in src and "heap_tex" not in src, "untransformed Classic ref remains in Vodka Composite"
+    return src
+
+
+def transform_pq_vodka(src: str) -> str:
+    """Transform PQ 6c948c6e HLSL to Vodka 0.8+ Promoted space1/space2 ABI."""
+    src = src.replace(
+        "cbuffer UserData : register(b0, space0) { uint4 ud[3]; };\n"
+        "ByteAddressBuffer _t252 : register(t252, space1);\n"
+        "ByteAddressBuffer _t253 : register(t253, space1);\n",
+        "cbuffer UserData : register(b0, space0) { uint4 ud[3]; };\n"
+        "cbuffer VkCB1    : register(b128, space1) { uint4 vk_cb1[4096]; };\n"
+        "cbuffer VkCB2    : register(b129, space1) { uint4 vk_cb2[4096]; };\n"
+        "ByteAddressBuffer      vk_cb0  : register(t128, space1);\n"
+        "Texture2DArray<float4> vk_bn   : register(t0, space2);\n"
+        "Texture2D<float4>      vk_src  : register(t1, space2);\n",
+        1,
+    )
+    src = src.replace("    uint tblA = ud[2].x;\n    uint rdx_hv_slot = (rdx_heap_view_slot > 0u) ? rdx_heap_view_slot : 606783u;\n", "", 1)
+    src = src.replace(
+        "    // 1. Sample linear AP1 input buffer (Game + UI) at table A + 64\n"
+        "    uint src_slot = min(_t252.Load(min(((tblA + 64u) >> 5u) << 2u, 2147483584u)), 999999u);\n"
+        "    Texture2D<float4> src_tex = ResourceDescriptorHeap[src_slot];\n"
+        "    float4 src = src_tex.SampleLevel(_s0, input.uv, 0.0f);",
+        "    float4 src = vk_src.SampleLevel(_s0, input.uv, 0.0f);",
+        1,
+    )
+    src = src.replace(
+        "    // 2. Load calibration CB at table A + 96\n"
+        "    uint cb1_w = _t252.Load(min(((tblA + 96u) >> 5u) << 2u, 2147483584u));\n"
+        "    bool cb1_hi = (cb1_w >> 31u) != 0u;\n"
+        "    uint cb1_slot = cb1_hi ? rdx_hv_slot : min(cb1_w, 999999u);\n"
+        "    uint cb1_base = cb1_hi ? (cb1_w << 4u) : 0u;\n"
+        "    ByteAddressBuffer cb1 = ResourceDescriptorHeap[cb1_slot];\n\n"
+        "    float black_pt   = asfloat(cb1.Load4(min(cb1_base + 112u, 2147483584u))).z;\n"
+        "    float gain       = asfloat(cb1.Load4(min(cb1_base + 128u, 2147483584u))).w;\n"
+        "    float contrast_s = asfloat(cb1.Load4(min(cb1_base + 144u, 2147483584u))).y;\n"
+        "    float4 row80     = asfloat(cb1.Load4(min(cb1_base +  80u, 2147483584u)));\n"
+        "    float max_nits_m = row80.y;\n"
+        "    float knee_frac  = row80.w;\n"
+        "    float slope_s    = asfloat(cb1.Load4(min(cb1_base +  96u, 2147483584u))).x;",
+        "    float black_pt   = asfloat(vk_cb1[7].z);\n"
+        "    float gain       = asfloat(vk_cb1[8].w);\n"
+        "    float contrast_s = asfloat(vk_cb1[9].y);\n"
+        "    float4 row80     = asfloat(vk_cb1[5]);\n"
+        "    float max_nits_m = row80.y;\n"
+        "    float knee_frac  = row80.w;\n"
+        "    float slope_s    = asfloat(vk_cb1[6].x);",
+        1,
+    )
+    src = src.replace(
+        "    // 3. Load display output CB at table A + 0 (raw view with t253 shift when bit 31 == 0)\n"
+        "    uint cb0_w = _t252.Load(min((tblA >> 5u) << 2u, 2147483584u));\n"
+        "    bool cb0_hi = (cb0_w >> 31u) != 0u;\n"
+        "    uint cb0_slot = cb0_hi ? rdx_hv_slot : min(cb0_w, 999999u);\n"
+        "    uint cb0_shift = _t253.Load(min(min(cb0_w, 2097151u) << 2u, 2147483584u));\n"
+        "    uint cb0_base = cb0_hi ? (cb0_w << 4u) : cb0_shift;\n"
+        "    ByteAddressBuffer cb0 = ResourceDescriptorHeap[cb0_slot];",
+        "    uint cb0_base = (ud[2u + ud[2].z].y & 3u) << 2u;",
+        1,
+    )
+    src = src.replace("cb0.Load(", "vk_cb0.Load(")
+    src = src.replace(
+        "    // 8. Blue-noise dither (table A + 128 CB & table A + 32 Texture2DArray)\n"
+        "    uint cb2_w = _t252.Load(min(((tblA + 128u) >> 5u) << 2u, 2147483584u));\n"
+        "    bool cb2_hi = (cb2_w >> 31u) != 0u;\n"
+        "    uint cb2_slot = cb2_hi ? rdx_hv_slot : min(cb2_w, 999999u);\n"
+        "    uint cb2_base = cb2_hi ? (cb2_w << 4u) : 0u;\n"
+        "    ByteAddressBuffer cb2 = ResourceDescriptorHeap[cb2_slot];\n"
+        "    uint4 dither_cfg = cb2.Load4(min(cb2_base + 32u, 2147483584u));\n"
+        "    if (dither_cfg.x != 0u)\n"
+        "    {\n"
+        "        uint frame_idx = cb2.Load4(min(cb2_base + 80u, 2147483584u)).w;\n"
+        "        int2 px = int2(uint2(input.pos.xy) & 63u);\n"
+        "        int slice = (dither_cfg.y != 0u) ? int(frame_idx & 31u) : 31;\n"
+        "        uint bn_slot = min(_t252.Load(min(((tblA + 32u) >> 5u) << 2u, 2147483584u)), 999999u);\n"
+        "        Texture2DArray<float4> bn_tex = ResourceDescriptorHeap[bn_slot];\n"
+        "        float n = mad(bn_tex.Load(int4(px, slice, 0)).x, 2.0f, -1.0f);",
+        "    uint4 dither_cfg = vk_cb2[2];\n"
+        "    if (dither_cfg.x != 0u)\n"
+        "    {\n"
+        "        uint frame_idx = vk_cb2[5].w;\n"
+        "        int2 px = int2(uint2(input.pos.xy) & 63u);\n"
+        "        int slice = (dither_cfg.y != 0u) ? int(frame_idx & 31u) : 31;\n"
+        "        float n = mad(vk_bn.Load(int4(px, slice, 0)).x, 2.0f, -1.0f);",
+        1,
+    )
+    assert "_t252" not in src and "_t253" not in src and "ResourceDescriptorHeap" not in src
+    return src
+
+
+def transform_ui_vodka(src: str) -> str:
+    """Transform HDR UI 886e627b HLSL to Vodka 0.8+ Promoted space1/space2 ABI."""
+    src = src.replace(
+        "cbuffer UserData : register(b0, space0) { uint4 ud[3]; };\n"
+        "ByteAddressBuffer _t252 : register(t252, space1);\n",
+        "cbuffer VkCB1 : register(b128, space1) { uint4 vk_cb1[4096]; };\n"
+        "cbuffer VkCB2 : register(b129, space1) { uint4 vk_cb2[4096]; };\n"
+        "Texture2DArray<float4> vk_bn  : register(t0, space2);\n"
+        "Texture2D<float4>      vk_src : register(t1, space2);\n",
+        1,
+    )
+    src = src.replace("    uint tblA = ud[2].x;\n    uint rdx_hv_slot = (rdx_heap_view_slot > 0u) ? rdx_heap_view_slot : 606783u;\n", "", 1)
+    src = src.replace(
+        "    // 1. Sample UI texture at table A + 32\n"
+        "    uint src_slot = min(_t252.Load(min(((tblA + 32u) >> 5u) << 2u, 2147483584u)), 999999u);\n"
+        "    Texture2D<float4> src_tex = ResourceDescriptorHeap[src_slot];\n"
+        "    float4 src = src_tex.SampleLevel(_s0, input.uv, 0.0f);\n\n"
+        "    // 2. Load UI / dither CB at table A + 96\n"
+        "    uint cb2_w = _t252.Load(min(((tblA + 96u) >> 5u) << 2u, 2147483584u));\n"
+        "    bool cb2_hi = (cb2_w >> 31u) != 0u;\n"
+        "    uint cb2_slot = cb2_hi ? rdx_hv_slot : min(cb2_w, 999999u);\n"
+        "    uint cb2_base = cb2_hi ? (cb2_w << 4u) : 0u;\n"
+        "    ByteAddressBuffer cb2 = ResourceDescriptorHeap[cb2_slot];\n\n"
+        "    uint4 row48 = cb2.Load4(min(cb2_base + 48u, 2147483584u));",
+        "    float4 src = vk_src.SampleLevel(_s0, input.uv, 0.0f);\n"
+        "    uint4 row48 = vk_cb2[3];",
+        1,
+    )
+    src = src.replace(
+        "    // 5. Load calibration CB at table A + 64\n"
+        "    uint cb1_w = _t252.Load(min(((tblA + 64u) >> 5u) << 2u, 2147483584u));\n"
+        "    bool cb1_hi = (cb1_w >> 31u) != 0u;\n"
+        "    uint cb1_slot = cb1_hi ? rdx_hv_slot : min(cb1_w, 999999u);\n"
+        "    uint cb1_base = cb1_hi ? (cb1_w << 4u) : 0u;\n"
+        "    ByteAddressBuffer cb1 = ResourceDescriptorHeap[cb1_slot];\n\n"
+        "    float pw_hi      = asfloat(cb1.Load4(min(cb1_base +  80u, 2147483584u))).x;\n"
+        "    float4 row96     = asfloat(cb1.Load4(min(cb1_base +  96u, 2147483584u)));\n"
+        "    float pw_lo      = row96.z;\n"
+        "    float knee_y     = row96.w;\n"
+        "    float black_pt   = asfloat(cb1.Load4(min(cb1_base + 112u, 2147483584u))).z;\n"
+        "    float gain       = asfloat(cb1.Load4(min(cb1_base + 128u, 2147483584u))).w;\n"
+        "    float contrast_s = asfloat(cb1.Load4(min(cb1_base + 144u, 2147483584u))).y;",
+        "    float pw_hi      = asfloat(vk_cb1[5].x);\n"
+        "    float4 row96     = asfloat(vk_cb1[6]);\n"
+        "    float pw_lo      = row96.z;\n"
+        "    float knee_y     = row96.w;\n"
+        "    float black_pt   = asfloat(vk_cb1[7].z);\n"
+        "    float gain       = asfloat(vk_cb1[8].w);\n"
+        "    float contrast_s = asfloat(vk_cb1[9].y);",
+        1,
+    )
+    src = src.replace(
+        "    // 6. Optional blue-noise dither (cb2+32, cb2+80.w, table A + 0 Texture2DArray)\n"
+        "    uint4 dither_cfg = cb2.Load4(min(cb2_base + 32u, 2147483584u));\n"
+        "    if (dither_cfg.x != 0u)\n"
+        "    {\n"
+        "        uint frame_idx = cb2.Load4(min(cb2_base + 80u, 2147483584u)).w;\n"
+        "        int2 px = int2(uint2(input.pos.xy) & 63u);\n"
+        "        int slice = (dither_cfg.y != 0u) ? int(frame_idx & 31u) : 31;\n"
+        "        uint bn_slot = min(_t252.Load(min((tblA >> 5u) << 2u, 2147483584u)), 999999u);\n"
+        "        Texture2DArray<float4> bn_tex = ResourceDescriptorHeap[bn_slot];\n"
+        "        float n = mad(bn_tex.Load(int4(px, slice, 0)).x, 2.0f, -1.0f);",
+        "    uint4 dither_cfg = vk_cb2[2];\n"
+        "    if (dither_cfg.x != 0u)\n"
+        "    {\n"
+        "        uint frame_idx = vk_cb2[5].w;\n"
+        "        int2 px = int2(uint2(input.pos.xy) & 63u);\n"
+        "        int slice = (dither_cfg.y != 0u) ? int(frame_idx & 31u) : 31;\n"
+        "        float n = mad(vk_bn.Load(int4(px, slice, 0)).x, 2.0f, -1.0f);",
+        1,
+    )
+    assert "_t252" not in src and "ud[" not in src and "ResourceDescriptorHeap" not in src
+    return src
+
+
 def compile_hlsl(hlsl_text: str, name: str) -> bytes:
     out_hlsl = os.path.join(BASE, "hdr_shaders", f"{name}.pixel.hlsl")
     out_dxil = os.path.join(BASE, "hdr_shaders", f"{name}.pixel.dxil")
@@ -1709,16 +2087,20 @@ for sym, fname, has_dm, has_nmb, has_mlut, has_noise in variants:
     all_syms.append(sym + "Uldc")
     compiled[sym + "LmbT252"] = compile_hlsl(transform_composite_abi(hlsl, "lmb_t252"), fname + "_lmbt252")
     all_syms.append(sym + "LmbT252")
+    compiled[sym + "Vodka"] = compile_hlsl(transform_composite_vodka(hlsl, has_dm, has_nmb, has_mlut, has_noise), fname + "_vodka")
+    all_syms.append(sym + "Vodka")
 
 compiled["kRenoDxPq6c94"] = compile_hlsl(PQ_6C94_HLSL, "6c948c6e56430fb7_renodx")
 compiled["kRenoDxPq6c94Uldc"] = compile_hlsl(transform_pq_abi(PQ_6C94_HLSL, "uldc"), "6c948c6e56430fb7_renodx_uldc")
 compiled["kRenoDxPq6c94LmbT252"] = compile_hlsl(transform_pq_abi(PQ_6C94_HLSL, "lmb_t252"), "6c948c6e56430fb7_renodx_lmbt252")
+compiled["kRenoDxPq6c94Vodka"] = compile_hlsl(transform_pq_vodka(PQ_6C94_HLSL), "6c948c6e56430fb7_renodx_vodka")
 compiled["kRenoDxUi886e"] = compile_hlsl(UI_886E_HLSL, "886e627be0526323_renodx")
 compiled["kRenoDxUi886eUldc"] = compile_hlsl(transform_ui_abi(UI_886E_HLSL, "uldc"), "886e627be0526323_renodx_uldc")
 compiled["kRenoDxUi886eLmbT252"] = compile_hlsl(transform_ui_abi(UI_886E_HLSL, "lmb_t252"), "886e627be0526323_renodx_lmbt252")
+compiled["kRenoDxUi886eVodka"] = compile_hlsl(transform_ui_vodka(UI_886E_HLSL), "886e627be0526323_renodx_vodka")
 all_syms.extend([
-    "kRenoDxPq6c94", "kRenoDxPq6c94Uldc", "kRenoDxPq6c94LmbT252",
-    "kRenoDxUi886e", "kRenoDxUi886eUldc", "kRenoDxUi886eLmbT252",
+    "kRenoDxPq6c94", "kRenoDxPq6c94Uldc", "kRenoDxPq6c94LmbT252", "kRenoDxPq6c94Vodka",
+    "kRenoDxUi886e", "kRenoDxUi886eUldc", "kRenoDxUi886eLmbT252", "kRenoDxUi886eVodka",
 ])
 
 orig_7c64_size, h_7c64 = load_shader_metadata(ORIG_7C64_DXIL, "kOrig7c64Size", "kOrig7c64Hash")

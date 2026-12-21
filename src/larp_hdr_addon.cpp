@@ -1,4 +1,4 @@
-// larp-hdr.addon64 v1.4.0 - RenoDX HDR Add-on for larp (ReShade 6+)
+// larp-hdr.addon64 v1.5.0 - RenoDX HDR Add-on for larp (ReShade 6+)
 // - Unlocks native HDR10 / scRGB presentation on larp-based builds and forks
 //   via Xbox GDK HDR GUID discovery + DXGI SetColorSpace1 (steps aside if LARP_HDR=1 is active).
 // - Injects a true pre-UI linear AP1 RenoDX tone mapper + OKLab/OKLCh color science + full-range
@@ -164,9 +164,10 @@ struct DisplayCaps {
 
 // Shader binding ABI for host larp forks
 enum ShaderAbi : uint8_t {
-    kAbiClassic = 0, // b0/space0 (ud[2]), t252 + t253, s0..s2
-    kAbiLmbUldc = 1, // b0/b1 space3 flat tables, packed shifts, global s0..s26 (s2/s3/s0)
-    kAbiLmbT252 = 2, // b0/space0 (compact ud[0]), t252 packed shifts (no t253), global s0..s26
+    kAbiClassic       = 0, // b0/space0 (ud[2]), t252 + t253, s0..s2
+    kAbiLmbUldc       = 1, // b0/b1 space3 flat tables, packed shifts, global s0..s26 (s2/s3/s0)
+    kAbiLmbT252       = 2, // b0/space0 (compact ud[0]), t252 packed shifts (no t253), global s0..s26
+    kAbiVodkaPromoted = 3, // b128..b130/t128..t130 space1 + t0..tN space2 promoted bindings, s0..s2
 };
 
 struct LayoutInfo {
@@ -277,6 +278,7 @@ thread_local std::vector<reshade::api::pipeline_layout_param> tl_layout_params;
 thread_local uint32_t tl_replaced_param_index = UINT32_MAX;
 thread_local uint8_t  tl_replaced_kind = kShaderComposite;
 thread_local uint8_t  tl_replaced_variant = 0;
+thread_local uint8_t  tl_replaced_abi = kAbiClassic;
 thread_local bool     tl_replaced_is_root_cbv = false;
 thread_local bool     tl_in_planes_override = false;
 thread_local bool     tl_in_cbv_override = false;
@@ -447,6 +449,12 @@ struct DxilAnalysis {
     bool has_t253 = false;
     bool has_global_samplers = false;
     bool has_b13_s50 = false;
+    bool has_vk_cb128 = false;
+    bool has_vk_space2 = false;
+    bool has_lmb_space2_cbv = false;
+    bool has_lmb_space4 = false;
+    bool uses_resource_heap = false;
+    uint32_t vodka_3d_mask = 0;
     uint32_t heap_view_slot = 0;
 };
 
@@ -523,6 +531,11 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                 bc = b + abs_bc + 4u;
                 bc_sz = sz_bc - 4u;
             }
+        } else if (std::memcmp(b + off, "SFI0", 4) == 0 && clen >= 8u) {
+            const uint64_t sfi0 = static_cast<uint64_t>(read_u32_le(b + off + 8u)) |
+                                  (static_cast<uint64_t>(read_u32_le(b + off + 12u)) << 32);
+            // Bit 25 (0x02000000): SHADER_FEATURE_RESOURCE_DESCRIPTOR_HEAP_INDEXING
+            out.uses_resource_heap = (sfi0 & 0x02000000ULL) != 0ULL;
         } else if (std::memcmp(b + off, "PSV0", 4) == 0 && clen >= 16u) {
             const uint32_t info_sz = read_u32_le(b + off + 8u);
             if (8u + info_sz + 8u <= clen) {
@@ -537,8 +550,12 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                         if (kind == 2u && space == 3u && lo == 0u) out.has_space3_a = true;
                         else if (kind == 2u && space == 3u && lo == 1u) out.has_space3_b = true;
                         else if (kind == 2u && space == 50u && lo == 13u) out.has_b13_s50 = true;
+                        else if (kind == 2u && space == 1u && lo == 128u) out.has_vk_cb128 = true;
+                        else if (kind == 2u && space == 2u) out.has_lmb_space2_cbv = true;
                         else if (kind == 4u && space == 1u && lo == 252u) out.has_t252 = true;
                         else if (kind == 4u && space == 1u && lo == 253u) out.has_t253 = true;
+                        else if ((kind >= 3u && kind <= 5u) && space == 2u) out.has_vk_space2 = true;
+                        else if ((kind >= 3u && kind <= 9u) && space == 4u) out.has_lmb_space4 = true;
                         else if (kind == 1u && space == 0u) {
                             ++psv_sampler_count;
                             if (lo >= 3u) out.has_global_samplers = true;
@@ -568,8 +585,26 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
     uint32_t add_96_cnt = 0;
     bool in_fn = false;
     std::unordered_map<int64_t, int32_t> small_consts;
+    std::unordered_map<int64_t, uint32_t> hv_const_ids;
     std::unordered_map<int64_t, bool> b1_handles;
     std::unordered_map<int64_t, uint32_t> b1_load_reg;
+    std::unordered_map<int64_t, uint32_t> vk_s2_resbind;
+    std::unordered_map<int64_t, uint32_t> lmb_s4_resbind;
+    std::unordered_map<int64_t, uint32_t> sampler_resbind;
+    std::unordered_map<int64_t, bool> resprop_2d;
+    std::unordered_map<int64_t, bool> vk_resprop_3d;
+    std::unordered_map<int64_t, uint32_t> vk_s2_handle_reg;
+    std::unordered_map<int64_t, uint32_t> lmb_s4_handle_reg;
+    std::unordered_map<int64_t, uint32_t> sampler_handle_reg;
+    std::unordered_map<int64_t, bool> tex2d_handles;
+    std::unordered_map<int64_t, bool> tex3d_handles;
+    uint32_t vodka_3d_mask = 0;
+    uint64_t lmb_s4_3d_mask = 0;
+    uint32_t sample60_pt_cnt = 0;
+    uint32_t sample62_2d_cnt = 0;
+    uint32_t sample62_3d_cnt = 0;
+    bool has_const_1_6 = false;
+    bool has_const_0_9 = false;
 
     auto read_abbrev_def = [&](std::vector<BcAbbrevOp> &ops) -> bool {
         const uint64_t nops = r.vbr(5);
@@ -712,20 +747,49 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                             else if (sv == 1280) { comp_mask |= 1u << 4; lmb_cb_mask |= 1u << 0; }
                             else if (sv == 1344) { comp_mask |= 1u << 5; lmb_cb_mask |= 1u << 1; }
                             else if (sv == 1520) lmb_cb_mask |= 1u << 2;
-                            else if (sv >= 100000 && sv <= 999998) {
-                                const uint32_t c = static_cast<uint32_t>(sv);
-                                if (hv_count == 0) { hv_candidate = c; hv_count = 1; }
-                                else if (hv_candidate != c) { ++hv_count; }
+                            else if (out.uses_resource_heap && !in_fn && sv >= 100000 && sv <= 999998) {
+                                // Defer heap_view_slot acceptance until verified as a live function-body select/heap operand
+                                // (ignores metadata-only i64 ShaderFlags like 0x00080010 = 524304 on space4-promoted shaders).
+                                hv_const_ids[cur_cid] = static_cast<uint32_t>(sv);
                             }
-                        } else if (code == 7u && !in_fn && rec.size() == 4u && id_resbind_b1s3 < 0) {
-                            // CST_CODE_AGGREGATE: match %dx.types.ResBind { i32 1, i32 1, i32 3, i8 2 } (b1, space3)
+                        } else if (code == 6u && !rec.empty()) {
+                            // CST_CODE_FLOAT: exact IEEE-754 float constants (1.6f & 0.9f unique to film grain Noise)
+                            if (rec[0] == 0x3FCCCCCDULL) has_const_1_6 = true;
+                            else if (rec[0] == 0x3F666666ULL) has_const_0_9 = true;
+                        } else if (code == 7u && !in_fn && (rec.size() == 4u || rec.size() == 2u)) {
                             auto get_sc = [&](uint64_t cid) -> int32_t {
                                 auto it = small_consts.find(static_cast<int64_t>(cid));
                                 return (it != small_consts.end()) ? it->second : -1;
                             };
-                            if (get_sc(rec[0]) == 1 && get_sc(rec[1]) == 1 &&
-                                get_sc(rec[2]) == 3 && get_sc(rec[3]) == 2) {
-                                id_resbind_b1s3 = cur_cid;
+                            if (rec.size() == 4u) {
+                                const int32_t r0 = get_sc(rec[0]);
+                                const int32_t r1 = get_sc(rec[1]);
+                                const int32_t r2 = get_sc(rec[2]);
+                                const int32_t r3 = get_sc(rec[3]);
+                                // CST_CODE_AGGREGATE: %dx.types.ResBind { i32 1, i32 1, i32 3, i8 2 } (b1, space3)
+                                if (id_resbind_b1s3 < 0 && r0 == 1 && r1 == 1 && r2 == 3 && r3 == 2) {
+                                    id_resbind_b1s3 = cur_cid;
+                                }
+                                // %dx.types.ResBind { i32 reg, i32 reg, i32 2, i8 0 } (Vodka space2 SRV)
+                                if (r0 >= 0 && r0 < 32 && r1 == r0 && r2 == 2 && r3 == 0) {
+                                    vk_s2_resbind[cur_cid] = static_cast<uint32_t>(r0);
+                                }
+                                // %dx.types.ResBind { i32 reg, i32 reg, i32 4, i8 0 } (LMB 0.8+ space4 SRV)
+                                if (r0 >= 0 && r0 < 64 && r1 == r0 && r2 == 4 && r3 == 0) {
+                                    lmb_s4_resbind[cur_cid] = static_cast<uint32_t>(r0);
+                                }
+                                // %dx.types.ResBind { i32 reg, i32 reg, i32 0, i8 3 } (Sampler s<reg>, space0)
+                                if (r0 >= 0 && r0 < 32 && r1 == r0 && r2 == 0 && r3 == 3) {
+                                    sampler_resbind[cur_cid] = static_cast<uint32_t>(r0);
+                                }
+                            } else if (rec.size() == 2u) {
+                                // %dx.types.ResourceProperties { i32 kind, ... } (2=Texture2D, 4=Texture3D)
+                                const int32_t kind_id = get_sc(rec[0]);
+                                if (kind_id == 2) {
+                                    resprop_2d[cur_cid] = true;
+                                } else if (kind_id == 4) {
+                                    vk_resprop_3d[cur_cid] = true;
+                                }
                             }
                         }
                         if (in_fn) ++fn_inst_idx;
@@ -737,8 +801,20 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                         const int64_t b_op = fn_inst_idx - static_cast<int64_t>(rec[1]);
                         if (id_960 >= 0 && (a == id_960 || b_op == id_960)) ++add_960_cnt;
                         if (id_96 >= 0 && (a == id_96 || b_op == id_96)) ++add_96_cnt;
-                    } else if (code == 34u && out.has_space3_b && rec.size() >= 5u) {
-                        // FUNC_CODE_INST_CALL: track b1 space3 handle & cbufferLoadLegacy(b1, reg)
+                    } else if ((code == 5u || code == 29u) && !hv_const_ids.empty() && rec.size() >= 3u) {
+                        // FUNC_CODE_INST_SELECT / VSELECT: real heap_view_slot is selected on bit-31 CONSTANTS_IN_HEAP
+                        const int64_t op0 = fn_inst_idx - static_cast<int64_t>(rec[0]);
+                        const int64_t op1 = fn_inst_idx - static_cast<int64_t>(rec[1]);
+                        for (int64_t op_id : {op0, op1}) {
+                            auto it_hv = hv_const_ids.find(op_id);
+                            if (it_hv != hv_const_ids.end()) {
+                                const uint32_t c = it_hv->second;
+                                if (hv_count == 0u) { hv_candidate = c; hv_count = 1u; }
+                                else if (hv_candidate != c) { ++hv_count; }
+                            }
+                        }
+                    } else if (code == 34u && (!hv_const_ids.empty() || out.has_space3_b || out.has_lmb_space4 || out.has_lmb_space2_cbv || (out.has_vk_cb128 && out.has_vk_space2)) && rec.size() >= 5u) {
+                        // FUNC_CODE_INST_CALL: track b1 space3, Vodka space2, LMB 0.8+ space4/sample, and createHandleFromHeap
                         const size_t fn_pos = (rec[1] & (1ULL << 15)) ? 3u : 2u;
                         const size_t arg_base = fn_pos + 1u;
                         if (arg_base + 2u <= rec.size()) {
@@ -747,10 +823,68 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                             auto it_op = small_consts.find(a0);
                             if (it_op != small_consts.end()) {
                                 const int32_t dxop = it_op->second;
-                                if (dxop == 217 && id_resbind_b1s3 >= 0 && a1 == id_resbind_b1s3) {
-                                    b1_handles[fn_inst_idx] = true;
-                                } else if (dxop == 216 && b1_handles.find(a1) != b1_handles.end()) {
-                                    b1_handles[fn_inst_idx] = true;
+                                if (dxop == 218) {
+                                    auto it_hv = hv_const_ids.find(a1);
+                                    if (it_hv != hv_const_ids.end()) {
+                                        const uint32_t c = it_hv->second;
+                                        if (hv_count == 0u) { hv_candidate = c; hv_count = 1u; }
+                                        else if (hv_candidate != c) { ++hv_count; }
+                                    }
+                                } else if (dxop == 217) {
+                                    if (id_resbind_b1s3 >= 0 && a1 == id_resbind_b1s3) {
+                                        b1_handles[fn_inst_idx] = true;
+                                    }
+                                    auto it_vk = vk_s2_resbind.find(a1);
+                                    if (it_vk != vk_s2_resbind.end()) {
+                                        vk_s2_handle_reg[fn_inst_idx] = it_vk->second;
+                                    }
+                                    auto it_s4 = lmb_s4_resbind.find(a1);
+                                    if (it_s4 != lmb_s4_resbind.end()) {
+                                        lmb_s4_handle_reg[fn_inst_idx] = it_s4->second;
+                                    }
+                                    auto it_sp = sampler_resbind.find(a1);
+                                    if (it_sp != sampler_resbind.end()) {
+                                        sampler_handle_reg[fn_inst_idx] = it_sp->second;
+                                    }
+                                } else if (dxop == 216) {
+                                    if (b1_handles.find(a1) != b1_handles.end()) {
+                                        b1_handles[fn_inst_idx] = true;
+                                    }
+                                    auto it_sh = sampler_handle_reg.find(a1);
+                                    if (it_sh != sampler_handle_reg.end()) {
+                                        sampler_handle_reg[fn_inst_idx] = it_sh->second;
+                                    }
+                                    if (arg_base + 3u <= rec.size()) {
+                                        const int64_t a2 = fn_inst_idx - static_cast<int64_t>(rec[arg_base + 2u]);
+                                        if (resprop_2d.find(a2) != resprop_2d.end()) {
+                                            tex2d_handles[fn_inst_idx] = true;
+                                        }
+                                        if (vk_resprop_3d.find(a2) != vk_resprop_3d.end()) {
+                                            tex3d_handles[fn_inst_idx] = true;
+                                            auto it_vh = vk_s2_handle_reg.find(a1);
+                                            if (it_vh != vk_s2_handle_reg.end()) {
+                                                vodka_3d_mask |= (1u << it_vh->second);
+                                            }
+                                            auto it_s4h = lmb_s4_handle_reg.find(a1);
+                                            if (it_s4h != lmb_s4_handle_reg.end()) {
+                                                lmb_s4_3d_mask |= (1ULL << it_s4h->second);
+                                            }
+                                        }
+                                    }
+                                } else if (dxop == 60 && arg_base + 3u <= rec.size()) {
+                                    const int64_t a2 = fn_inst_idx - static_cast<int64_t>(rec[arg_base + 2u]);
+                                    auto it_sh = sampler_handle_reg.find(a2);
+                                    const uint32_t pt_reg = out.has_global_samplers ? 2u : 0u;
+                                    if (it_sh != sampler_handle_reg.end() && it_sh->second == pt_reg) {
+                                        ++sample60_pt_cnt;
+                                    }
+                                } else if (dxop == 62) {
+                                    if (tex2d_handles.find(a1) != tex2d_handles.end()) {
+                                        ++sample62_2d_cnt;
+                                    }
+                                    if (tex3d_handles.find(a1) != tex3d_handles.end()) {
+                                        ++sample62_3d_cnt;
+                                    }
                                 } else if (dxop == 59 && arg_base + 3u <= rec.size() &&
                                            b1_handles.find(a1) != b1_handles.end()) {
                                     const int64_t a2 = fn_inst_idx - static_cast<int64_t>(rec[arg_base + 2u]);
@@ -789,18 +923,52 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
 
     parse_block(parse_block, UINT32_MAX, 2u, 0, r.total_bits);
     out.parsed = !r.eof;
-    // Match classic comp_mask (all 6 table/CB constants), LMB space3 b1_sig_mask (entries 31/38/39/40/42 + CB),
-    // or LMB compact-t252 (992/1216/1248/1280/1344 + 1520 = 0x5f0).
-    const bool classic_comp = (comp_mask == 0x3Fu);
-    const bool lmb_uldc_comp = out.has_space3_b && (b1_sig_mask == 0x1Fu) && (lmb_cb_mask == 0x7u);
-    const bool lmb_t252_comp = out.has_t252 && !out.has_t253 && ((comp_mask & 0x3Eu) == 0x3Eu) && (lmb_cb_mask == 0x7u);
-    out.has_comp_sig = classic_comp || lmb_uldc_comp || lmb_t252_comp;
-    if (!out.has_space3_b) {
-        out.has_dm = (add_960_cnt >= 2u);
-        out.has_noise = (add_96_cnt >= 2u) || out.has_mlut;
+    out.vodka_3d_mask = vodka_3d_mask;
+    if (out.has_vk_cb128 && out.has_vk_space2) {
+        // Vodka 0.8+ Promoted space1/space2 ABI: exact 32-bit Texture3D bitmask identifies all 12 PS_Composite variants
+        out.has_dm = out.has_nmb = out.has_mlut = out.has_noise = false;
+        switch (vodka_3d_mask) {
+            case 0x00010B40u: out.has_comp_sig = true; break;
+            case 0x00021340u: out.has_comp_sig = true; out.has_dm = true; break;
+            case 0x00021640u: out.has_comp_sig = true; out.has_nmb = true; break;
+            case 0x00042640u: out.has_comp_sig = true; out.has_dm = true; out.has_nmb = true; break;
+            case 0x00021540u: out.has_comp_sig = true; out.has_noise = true; break;
+            case 0x00042540u: out.has_comp_sig = true; out.has_dm = true; out.has_noise = true; break;
+            case 0x00042A40u: out.has_comp_sig = true; out.has_nmb = true; out.has_noise = true; break;
+            case 0x00084A40u: out.has_comp_sig = true; out.has_dm = true; out.has_nmb = true; out.has_noise = true; break;
+            case 0x04977440u: out.has_comp_sig = true; out.has_mlut = true; out.has_noise = true; break;
+            case 0x09277440u: out.has_comp_sig = true; out.has_dm = true; out.has_mlut = true; out.has_noise = true; break;
+            case 0x092EE840u: out.has_comp_sig = true; out.has_nmb = true; out.has_mlut = true; out.has_noise = true; break;
+            case 0x124EE840u: out.has_comp_sig = true; out.has_dm = true; out.has_nmb = true; out.has_mlut = true; out.has_noise = true; break;
+            default: break;
+        }
+    } else if (out.has_lmb_space4 || out.has_lmb_space2_cbv) {
+        // LMB 0.8+ space4 static-view promotion and/or space2 promo CBVs (+ space3 flat tables / t252):
+        // Identify PS_Composite via raw A+192 offset 1520 + >= 4 Texture3D sampleLevel/space4 + table backing,
+        // and decode all 12 variants via ABI-independent Texture3D/sample/sampleLevel/float invariants.
+        uint32_t s4_3d_cnt = 0;
+        for (uint64_t m = lmb_s4_3d_mask; m != 0ULL; m &= (m - 1ULL)) ++s4_3d_cnt;
+        const bool has_table_backing = (out.has_space3_a && out.has_space3_b) || out.has_t252;
+        const bool has_3d_sig = (s4_3d_cnt >= 5u) || (sample62_3d_cnt >= 4u);
+        out.has_comp_sig = has_table_backing && ((lmb_cb_mask & 4u) != 0u) && has_3d_sig;
+        out.has_mlut  = (s4_3d_cnt >= 8u) || (sample62_3d_cnt >= 8u);
+        out.has_nmb   = (sample62_2d_cnt >= 2u);
+        out.has_dm    = ((sample60_pt_cnt & 1u) != 0u);
+        out.has_noise = out.has_mlut || (has_const_1_6 && has_const_0_9);
     } else {
-        // In space3 ULDC mode, B+0x60 is table entry 3 (no +96 add), so film grain CB4(96) is the sole +96 add.
-        out.has_noise = (add_96_cnt >= 1u) || out.has_mlut;
+        // Match classic comp_mask (all 6 table/CB constants), LMB space3 b1_sig_mask (entries 31/38/39/40/42 + CB),
+        // or LMB compact-t252 (992/1216/1248/1280/1344 + 1520 = 0x5f0).
+        const bool classic_comp = (comp_mask == 0x3Fu);
+        const bool lmb_uldc_comp = out.has_space3_b && (b1_sig_mask == 0x1Fu) && (lmb_cb_mask == 0x7u);
+        const bool lmb_t252_comp = out.has_t252 && !out.has_t253 && ((comp_mask & 0x3Eu) == 0x3Eu) && (lmb_cb_mask == 0x7u);
+        out.has_comp_sig = classic_comp || lmb_uldc_comp || lmb_t252_comp;
+        if (!out.has_space3_b) {
+            out.has_dm = (add_960_cnt >= 2u);
+            out.has_noise = (add_96_cnt >= 2u) || out.has_mlut;
+        } else {
+            // In space3 ULDC mode, B+0x60 is table entry 3 (no +96 add), so film grain CB4(96) is the sole +96 add.
+            out.has_noise = (add_96_cnt >= 1u) || out.has_mlut;
+        }
     }
     if (hv_count == 1u) out.heap_view_slot = hv_candidate;
     return out;
@@ -1391,6 +1559,12 @@ void apply_hdr_colorspace(reshade::api::swapchain *swapchain, const char *reason
 
     DXGI_SWAP_CHAIN_DESC1 desc{};
     if (SUCCEEDED(sc3->GetDesc1(&desc))) {
+        if (desc.Width < 320u || desc.Height < 200u) {
+            log_info("(%s) Ignoring auxiliary %ux%u swapchain (fmt=%d).",
+                     reason, desc.Width, desc.Height, static_cast<int>(desc.Format));
+            sc3->Release();
+            return;
+        }
         IDXGIOutput *containing_output = nullptr;
         sc3->GetContainingOutput(&containing_output);
         const DisplayCaps caps = query_display_caps(containing_output);
@@ -1690,6 +1864,8 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
     bool has_ps_t253 = false;
     bool has_ps_flat_a = false;
     bool has_ps_flat_b = false;
+    bool has_ps_vk_cb128 = false;
+    bool has_ps_vk_space2 = false;
     uint32_t ps_other_params = 0;
     uint32_t ps_static_samplers = 0;
     uint32_t est_dwords = 0;
@@ -1702,6 +1878,9 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
         const bool is_srv =
             dtype == reshade::api::descriptor_type::shader_resource_view ||
             dtype == reshade::api::descriptor_type::buffer_shader_resource_view;
+        const bool is_uav =
+            dtype == reshade::api::descriptor_type::unordered_access_view ||
+            dtype == reshade::api::descriptor_type::buffer_unordered_access_view;
         const bool is_cbv = (dtype == reshade::api::descriptor_type::constant_buffer);
         if (is_cbv && space == 50u && reg == 13u) {
             return true; // Host already provides b13/space50 Root CBV (e.g. LMB hdr_join)
@@ -1717,6 +1896,20 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
         }
         if (is_cbv && space == 2u && count == 1u && reg < 4u) {
             return false; // PROMO_CBV_SPACE (gfx_canon / ULDC)
+        }
+        if ((is_srv || is_uav) && space == 4u) {
+            return false; // STATIC_VIEW_SPACE (LMB 0.8+ static view promotion table)
+        }
+        if (is_cbv && space == 1u && reg >= 128u && reg <= 135u) {
+            if (reg <= 128u && reg + std::max(1u, count) > 128u) has_ps_vk_cb128 = true;
+            return false; // Vodka 0.8+ Promoted space1 CBVs (b128..b130)
+        }
+        if (is_srv && space == 1u && reg >= 128u && reg <= 135u) {
+            return false; // Vodka 0.8+ Promoted space1 raw ByteAddressBuffers (t128..t130)
+        }
+        if (is_srv && space == 2u) {
+            has_ps_vk_space2 = true;
+            return false; // Vodka 0.8+ Promoted space2 textures/buffers (t0..tN)
         }
         ++ps_other_params;
         return false;
@@ -1765,8 +1958,10 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
                     }
                 }
             }
-            // M7: ReShade 6.x pads static-sampler slots with 1 dummy DWORD root constant in D3D12
-            est_dwords += is_static_sampler ? 1u : 2u;
+            // D3D12 static samplers cost 0 root-signature DWORDs; descriptor tables cost 1 DWORD; push descriptors cost 2.
+            const bool is_push_desc =
+                (p.type == reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges_and_flags);
+            est_dwords += is_static_sampler ? 0u : (is_push_desc ? 2u : 1u);
         } else {
             const uint32_t rc = p.descriptor_table.count;
             const auto *r = p.descriptor_table.ranges;
@@ -1780,7 +1975,9 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
                     }
                 }
             }
-            est_dwords += 2u;
+            const bool is_push_desc =
+                (p.type == reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges);
+            est_dwords += is_push_desc ? 2u : 1u;
         }
     }
 
@@ -1816,11 +2013,12 @@ bool on_create_pipeline_layout(reshade::api::device *device, uint32_t &param_cou
         return true;
     }
 
-    // 2. LMB 0.6.3 native ULDC (b0/b1 space3 flat tables) or LMB compact t252 + global static samplers:
-    //    Inject a 2-DWORD Root CBV at b13/space50 (fits safely under 64 DWORDs even with 27 static samplers).
+    // 2. LMB 0.6.3 native ULDC (b0/b1 space3 flat tables), LMB compact t252, or Vodka 0.8+ Promoted space1/space2:
+    //    Inject a 2-DWORD Root CBV at b13/space50 (fits safely under 64 DWORDs).
     const bool match_lmb_uldc = has_ps_flat_a && (ps_static_samplers >= 1u);
     const bool match_lmb_t252 = has_ps_ud && has_ps_t252 && !has_ps_t253 && !has_ps_flat_a && (ps_static_samplers >= 4u);
-    if ((match_lmb_uldc || match_lmb_t252) && param_count <= 48u && (est_dwords + 2u) <= 64u) {
+    const bool match_vodka_promoted = has_ps_vk_cb128 && has_ps_vk_space2 && (ps_static_samplers == 1u || ps_static_samplers == 3u);
+    if ((match_lmb_uldc || match_lmb_t252 || match_vodka_promoted) && param_count <= 48u && (est_dwords + 2u) <= 64u) {
         tl_layout_params.assign(params, params + param_count);
         reshade::api::pipeline_layout_param extra{};
         extra.type = reshade::api::pipeline_layout_param_type::push_descriptors;
@@ -1858,6 +2056,8 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
     bool has_ps_flat_a = false;
     bool has_ps_t252 = false;
     bool has_ps_t253 = false;
+    bool has_ps_vk_cb128 = false;
+    bool has_ps_vk_space2 = false;
     uint32_t ps_static_samplers = 0;
 
     auto inspect_desc = [&](uint32_t idx, reshade::api::shader_stage vis, reshade::api::descriptor_type dtype,
@@ -1872,10 +2072,15 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
         if (dtype == reshade::api::descriptor_type::constant_buffer && space == 3u && reg == 0u) {
             has_ps_flat_a = true;
         }
+        if (dtype == reshade::api::descriptor_type::constant_buffer && space == 1u &&
+            reg <= 128u && reg + std::max(1u, count) > 128u) {
+            has_ps_vk_cb128 = true;
+        }
         if (dtype == reshade::api::descriptor_type::shader_resource_view ||
             dtype == reshade::api::descriptor_type::buffer_shader_resource_view) {
             if (space == 1u && reg == 252u) has_ps_t252 = true;
             else if (space == 1u && reg == 253u) has_ps_t253 = true;
+            else if (space == 2u) has_ps_vk_space2 = true;
             else if (space == 0u && reg == 0u && planes_srv_count_ok(count)) planes_has_t0 = true;
         }
     };
@@ -1931,8 +2136,10 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
         LayoutInfo info{};
         info.param_index = b13_param_idx;
         info.is_root_cbv = b13_is_cbv;
-        info.abi = has_ps_flat_a ? kAbiLmbUldc
-                                 : ((has_ps_t252 && !has_ps_t253 && ps_static_samplers >= 4u) ? kAbiLmbT252 : kAbiClassic);
+        info.abi = (has_ps_vk_cb128 && has_ps_vk_space2)
+                       ? kAbiVodkaPromoted
+                       : (has_ps_flat_a ? kAbiLmbUldc
+                                        : ((has_ps_t252 && !has_ps_t253 && ps_static_samplers >= 4u) ? kAbiLmbT252 : kAbiClassic));
         std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
         g_layout_info[layout.handle] = info;
         return;
@@ -2028,6 +2235,29 @@ void select_composite_dxil(uint8_t variant_flags, uint8_t abi, const void *&out_
                 case 2u: out_code = kRenoDxCompNMBLmbT252;   out_size = sizeof(kRenoDxCompNMBLmbT252);   break;
                 case 3u: out_code = kRenoDxCompNMBDMLmbT252; out_size = sizeof(kRenoDxCompNMBDMLmbT252); break;
                 default: out_code = kRenoDxCompPlainLmbT252; out_size = sizeof(kRenoDxCompPlainLmbT252); break;
+            }
+        }
+    } else if (abi == kAbiVodkaPromoted) {
+        if (variant_flags & 4u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompMLUTDMVodka;    out_size = sizeof(kRenoDxCompMLUTDMVodka);    break;
+                case 2u: out_code = kRenoDxCompMLUTNMBVodka;   out_size = sizeof(kRenoDxCompMLUTNMBVodka);   break;
+                case 3u: out_code = kRenoDxCompMLUTNMBDMVodka; out_size = sizeof(kRenoDxCompMLUTNMBDMVodka); break;
+                default: out_code = kRenoDxCompMLUTVodka;      out_size = sizeof(kRenoDxCompMLUTVodka);      break;
+            }
+        } else if (variant_flags & 8u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompNoiseDMVodka;    out_size = sizeof(kRenoDxCompNoiseDMVodka);    break;
+                case 2u: out_code = kRenoDxCompNoiseNMBVodka;   out_size = sizeof(kRenoDxCompNoiseNMBVodka);   break;
+                case 3u: out_code = kRenoDxCompNoiseNMBDMVodka; out_size = sizeof(kRenoDxCompNoiseNMBDMVodka); break;
+                default: out_code = kRenoDxCompNoiseVodka;      out_size = sizeof(kRenoDxCompNoiseVodka);      break;
+            }
+        } else {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompDMVodka;    out_size = sizeof(kRenoDxCompDMVodka);    break;
+                case 2u: out_code = kRenoDxCompNMBVodka;   out_size = sizeof(kRenoDxCompNMBVodka);   break;
+                case 3u: out_code = kRenoDxCompNMBDMVodka; out_size = sizeof(kRenoDxCompNMBDMVodka); break;
+                default: out_code = kRenoDxCompPlainVodka; out_size = sizeof(kRenoDxCompPlainVodka); break;
             }
         }
     } else {
@@ -2136,10 +2366,12 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
                             log_info("Auto-detected host heap_view_slot=%u (was %u)", dx.heap_view_slot, prev);
                         }
                     }
-                    log_info("PS_Composite matched via DXIL analyzer (size=%zu, hash=0x%016llX, variant=%u [DM=%u NMB=%u MLUT=%u NOISE=%u], heap_slot=%u)",
+                    log_info("PS_Composite matched via DXIL analyzer (size=%zu, hash=0x%016llX, variant=%u [DM=%u NMB=%u MLUT=%u NOISE=%u], s3=%u%u t252=%u s2=%u s4=%u rh=%u, heap_slot=%u)",
                              sz, static_cast<unsigned long long>(fnv1a64(shader->code, sz)),
                              static_cast<unsigned>(variant_flags),
                              dx.has_dm ? 1u : 0u, dx.has_nmb ? 1u : 0u, dx.has_mlut ? 1u : 0u, dx.has_noise ? 1u : 0u,
+                             dx.has_space3_a ? 1u : 0u, dx.has_space3_b ? 1u : 0u, dx.has_t252 ? 1u : 0u,
+                             dx.has_lmb_space2_cbv ? 1u : 0u, dx.has_lmb_space4 ? 1u : 0u, dx.uses_resource_heap ? 1u : 0u,
                              dx.heap_view_slot);
                 }
             }
@@ -2161,7 +2393,9 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
                                  prev);
                     }
                 }
-                if (kind == kShaderComposite && dx_info.has_comp_sig) {
+                if (kind == kShaderComposite && dx_info.has_comp_sig &&
+                    !(dx_info.has_vk_cb128 && dx_info.has_vk_space2) &&
+                    !dx_info.has_lmb_space2_cbv) {
                     if (!dx_info.has_grad_const && !g_host_no_gradient.exchange(true, std::memory_order_relaxed)) {
                         log_info("Auto-detected host LARP_NO_SCREEN_GRADIENT in PS_Composite; preserving screen-gradient strip.");
                     }
@@ -2190,7 +2424,9 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         // Determine exact replacement ABI from the incoming shader's own PSV0 resource bindings
         uint8_t abi = linfo.abi;
         if (dx_info.parsed) {
-            if (kind == kShaderComposite) {
+            if (dx_info.has_vk_cb128 && dx_info.has_vk_space2) {
+                abi = kAbiVodkaPromoted;
+            } else if (kind == kShaderComposite) {
                 if (dx_info.has_space3_a && dx_info.has_space3_b) abi = kAbiLmbUldc;
                 else if (dx_info.has_t252 && !dx_info.has_t253 && dx_info.has_global_samplers) abi = kAbiLmbT252;
                 else abi = kAbiClassic;
@@ -2205,7 +2441,10 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         }
 
         if (kind == kShaderPqOutput) {
-            if (abi == kAbiLmbUldc) {
+            if (abi == kAbiVodkaPromoted) {
+                shader->code = kRenoDxPq6c94Vodka;
+                shader->code_size = sizeof(kRenoDxPq6c94Vodka);
+            } else if (abi == kAbiLmbUldc) {
                 shader->code = kRenoDxPq6c94Uldc;
                 shader->code_size = sizeof(kRenoDxPq6c94Uldc);
             } else if (abi == kAbiLmbT252) {
@@ -2216,7 +2455,10 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
                 shader->code_size = sizeof(kRenoDxPq6c94);
             }
         } else if (kind == kShaderUiHdr) {
-            if (abi == kAbiLmbUldc) {
+            if (abi == kAbiVodkaPromoted) {
+                shader->code = kRenoDxUi886eVodka;
+                shader->code_size = sizeof(kRenoDxUi886eVodka);
+            } else if (abi == kAbiLmbUldc) {
                 shader->code = kRenoDxUi886eUldc;
                 shader->code_size = sizeof(kRenoDxUi886eUldc);
             } else if (abi == kAbiLmbT252) {
@@ -2236,6 +2478,7 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         tl_replaced_param_index = linfo.param_index;
         tl_replaced_kind = kind;
         tl_replaced_variant = variant_flags;
+        tl_replaced_abi = abi;
         tl_replaced_is_root_cbv = linfo.is_root_cbv;
         return true;
     }
@@ -2247,6 +2490,7 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
     if (tl_replaced_param_index != UINT32_MAX && pipeline.handle != 0) {
         const uint8_t kind = tl_replaced_kind;
         const uint8_t variant = tl_replaced_variant;
+        const uint8_t abi = tl_replaced_abi;
         const uint32_t param_idx = tl_replaced_param_index;
         const bool is_root_cbv = tl_replaced_is_root_cbv;
         bool stored = false;
@@ -2286,9 +2530,10 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
             const char *kdesc = (kind == kShaderPqOutput)
                                     ? "PQ output & cb1 fix"
                                     : ((kind == kShaderUiHdr) ? "HDR UI brightness hook" : "pre-UI tonemapper");
-            log_info("Injected RenoDX %s (variant=%u, %s) into PSO (handle=0x%llX, root_param=%u)",
+            log_info("Injected RenoDX %s (variant=%u, abi=%u, %s) into PSO (handle=0x%llX, root_param=%u)",
                      kdesc,
                      static_cast<unsigned>(variant),
+                     static_cast<unsigned>(abi),
                      is_root_cbv ? "RootCBV" : "PushConst",
                      static_cast<unsigned long long>(pipeline.handle),
                      param_idx);
@@ -2683,7 +2928,7 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     const bool ui_synced = g_hdr_applied.load(std::memory_order_relaxed) && pq_psos > 0u && (ui_psos > 0u || planes_ui_draws > 0u);
 
     // Status Banner
-    ImGui::Text("RenoDX HDR v1.4.0 (larp-hdr.addon64)");
+    ImGui::Text("RenoDX HDR v1.5.0 (larp-hdr.addon64)");
     ImGui::Separator();
 
     if (sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
@@ -2709,7 +2954,9 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     }
 
     const uint8_t active_abi = g_active_abi.load(std::memory_order_relaxed);
-    const char *abi_tag = (active_abi == kAbiLmbUldc) ? " [LMB ULDC]" : ((active_abi == kAbiLmbT252) ? " [LMB]" : "");
+    const char *abi_tag = (active_abi == kAbiLmbUldc) ? " [LMB ULDC]"
+                        : ((active_abi == kAbiLmbT252) ? " [LMB]"
+                        : ((active_abi == kAbiVodkaPromoted) ? " [Vodka]" : ""));
     if (g_host_b13_too_small.load(std::memory_order_relaxed)) {
         ImGui::TextColored(ImVec4(1.00f, 0.35f, 0.25f, 1.0f),
                            "WARNING: Host built-in hdr_tonemap is active (<30 DW) - set hdr_tonemap = off & restart!");
@@ -3092,7 +3339,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         case DLL_PROCESS_ATTACH:
             if (!reshade::register_addon(hinst)) return FALSE;
             load_config();
-            log_info("Loaded larp-hdr RenoDX v1.4.0 (mode=%d, tm_hook=%d, tm_type=%d)",
+            log_info("Loaded larp-hdr RenoDX v1.5.0 (mode=%d, tm_hook=%d, tm_type=%d)",
                      g_cfg.mode, g_cfg.enable_tonemapper_hook, g_cfg.tone_map_type);
             install_larp_hdr_hook();
             reshade::register_event<reshade::addon_event::init_device>(on_init_device);
