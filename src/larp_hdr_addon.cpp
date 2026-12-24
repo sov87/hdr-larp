@@ -138,8 +138,17 @@ struct Config {
     float highlight_saturation = 1.0f;
     float blowout = 0.0f;
     float flare = 0.0f;
-    float hue_correction = 0.75f;       // OKLCh hue preservation (0.75 = <1.5 deg hue error on bright sunsets)
+    float hue_correction = 1.0f;        // Official RenoDX hue correction (0.0=off, 1.0=full)
     float color_grade_strength = 1.0f;
+    // Official RenoDX Advanced controls (packed into shader words [20..27] when tone_map_type != 7)
+    int hue_processor = 0;              // 0=OKLab, 1=ICtCp, 2=darktable UCS
+    int scaling_method = 0;             // 0=Luminance, 1=Per-Channel, 2=Max-Channel
+    float blowout_restoration = 0.0f;   // ApplyPerChannelCorrection blowout restoration (0..1)
+    float grade_hue_correction = 0.0f;  // ApplyPerChannelCorrection grade hue correction (0..1)
+    float grade_chroma_correction = 0.0f; // ApplyPerChannelCorrection grade chrominance correction (0..1)
+    int bypass_lut2 = 1;                // 0=UpgradeToneMap (preserve LUT2 ACES look), 1=Bypass LUT2 (Direct LUT1, recommended)
+    int gamma_correction = 0;           // 0=None (Native Linear), 1=2.2, 2=2.4
+    int working_color_space = 1;        // 0=BT.709, 1=BT.2020 (Wide Gamut), 2=AP1
     float psychov_cone_response_exponent = 1.0f;
     float psychov_adaptive_anchor = 0.18f;
     float psychov_background_anchor = 0.18f;
@@ -1058,22 +1067,36 @@ RenoDXShaderData compute_shader_data(const Config &cfg, const DisplayCaps &caps)
     d.vignette_strength = cfg.vignette_strength;
     d.flags = cfg.enabled ? 1.0f : 0.0f;
     d.ui_nits = (cfg.ui_nits > 0.5f) ? std::clamp(cfg.ui_nits, 50.0f, 500.0f) : 0.0f;
-    d.white_clip = (cfg.white_clip > 0.5f) ? std::clamp(cfg.white_clip, 4.0f, 50.0f) : 0.0f;
-    d.shoulder_start = (cfg.shoulder_start > 0.05f) ? std::clamp(cfg.shoulder_start, 0.15f, 0.80f) : 0.0f;
-    d.psychov_cone_response_exponent = std::clamp(cfg.psychov_cone_response_exponent, 0.1f, 4.0f);
-    d.psychov_adaptive_anchor = std::clamp(cfg.psychov_adaptive_anchor, 0.001f, 4.0f);
-    // Match the PsychoV35 shader's peak in Scene paper white units. Leave room
-    // for the cone response's 1 - anchor_power denominator below the peak.
-    const float scene_peak = d.peak_nits / std::min(d.game_nits, d.peak_nits);
-    const float background_anchor_limit = std::min(4.0f, 0.99f * scene_peak);
-    d.psychov_background_anchor = std::clamp(cfg.psychov_background_anchor, 0.001f, background_anchor_limit);
-    d.psychov_gamut_compression = std::clamp(cfg.psychov_gamut_compression, 0.0f, 1.0f);
-    d.psychov_target_gamut = static_cast<float>(std::clamp(cfg.psychov_target_gamut, 0, 1));
-    d.psychov_compression = std::clamp(cfg.psychov_compression, 0.0f, 4.0f);
-    d.psychov_human_gamut_conditioning = cfg.psychov_human_gamut_conditioning ? 1.0f : 0.0f;
-    d.psychov_gamut_fill = cfg.psychov_gamut_fill ? 1.0f : 0.0f;
-    d.psychov_fit_mode = static_cast<float>(std::clamp(cfg.psychov_fit_mode, 0, 4));
-    d.psychov_fit_power = std::clamp(cfg.psychov_fit_power, 0.0f, 8.0f);
+    d.white_clip = (cfg.white_clip > 0.5f) ? std::clamp(cfg.white_clip, 1.0f, 500.0f) : 0.0f;
+    d.shoulder_start = (cfg.shoulder_start > 0.05f) ? std::clamp(cfg.shoulder_start, 0.15f, 0.85f) : 0.0f;
+    if (cfg.tone_map_type == 7) {
+        d.psychov_cone_response_exponent = std::clamp(cfg.psychov_cone_response_exponent, 0.1f, 4.0f);
+        d.psychov_adaptive_anchor = std::clamp(cfg.psychov_adaptive_anchor, 0.001f, 4.0f);
+        // Match the PsychoV35 shader's peak in Scene paper white units. Leave room
+        // for the cone response's 1 - anchor_power denominator below the peak.
+        const float scene_peak = d.peak_nits / std::min(d.game_nits, d.peak_nits);
+        const float background_anchor_limit = std::min(4.0f, 0.99f * scene_peak);
+        d.psychov_background_anchor = std::clamp(cfg.psychov_background_anchor, 0.001f, background_anchor_limit);
+        d.psychov_gamut_compression = std::clamp(cfg.psychov_gamut_compression, 0.0f, 1.0f);
+        d.psychov_target_gamut = static_cast<float>(std::clamp(cfg.psychov_target_gamut, 0, 1));
+        d.psychov_compression = std::clamp(cfg.psychov_compression, 0.0f, 4.0f);
+        d.psychov_human_gamut_conditioning = cfg.psychov_human_gamut_conditioning ? 1.0f : 0.0f;
+        d.psychov_gamut_fill = cfg.psychov_gamut_fill ? 1.0f : 0.0f;
+        d.psychov_fit_mode = static_cast<float>(std::clamp(cfg.psychov_fit_mode, 0, 4));
+        d.psychov_fit_power = std::clamp(cfg.psychov_fit_power, 0.0f, 8.0f);
+    } else {
+        // Official RenoDX controls share words [20..27] when PsychoV35 is not active
+        d.psychov_cone_response_exponent = static_cast<float>(std::clamp(cfg.hue_processor, 0, 2));
+        d.psychov_adaptive_anchor        = static_cast<float>(std::clamp(cfg.scaling_method, 0, 2));
+        d.psychov_background_anchor      = std::clamp(cfg.blowout_restoration, 0.0f, 1.0f);
+        d.psychov_gamut_compression      = std::clamp(cfg.grade_hue_correction, 0.0f, 1.0f);
+        d.psychov_target_gamut           = std::clamp(cfg.grade_chroma_correction, 0.0f, 1.0f);
+        d.psychov_compression            = cfg.bypass_lut2 ? 1.0f : 0.0f;
+        d.psychov_human_gamut_conditioning = static_cast<float>(std::clamp(cfg.gamma_correction, 0, 2));
+        d.psychov_gamut_fill             = static_cast<float>(std::clamp(cfg.working_color_space, 0, 2));
+        d.psychov_fit_mode               = 0.0f;
+        d.psychov_fit_power              = 0.0f;
+    }
     d.ui_flags = 0.0f; // Dynamically populated per bind when 6c948c6e + 886e627b are both active in HDR
     return d;
 }
@@ -1157,6 +1180,14 @@ void save_config_to_ini(const Config &c) {
     write_ini_float(ini.c_str(), L"RenoDX", L"Flare", c.flare);
     write_ini_float(ini.c_str(), L"RenoDX", L"HueCorrection", c.hue_correction);
     write_ini_float(ini.c_str(), L"RenoDX", L"ColorGradeStrength", c.color_grade_strength);
+    write_ini_int(ini.c_str(), L"RenoDX", L"HueProcessor", c.hue_processor);
+    write_ini_int(ini.c_str(), L"RenoDX", L"ScalingMethod", c.scaling_method);
+    write_ini_float(ini.c_str(), L"RenoDX", L"BlowoutRestoration", c.blowout_restoration);
+    write_ini_float(ini.c_str(), L"RenoDX", L"GradeHueCorrection", c.grade_hue_correction);
+    write_ini_float(ini.c_str(), L"RenoDX", L"GradeChromaCorrection", c.grade_chroma_correction);
+    write_ini_int(ini.c_str(), L"RenoDX", L"BypassLut2", c.bypass_lut2);
+    write_ini_int(ini.c_str(), L"RenoDX", L"GammaCorrection", c.gamma_correction);
+    write_ini_int(ini.c_str(), L"RenoDX", L"WorkingColorSpace", c.working_color_space);
     write_ini_float(ini.c_str(), L"RenoDX", L"PsychoVConeResponseExponent", c.psychov_cone_response_exponent);
     write_ini_float(ini.c_str(), L"RenoDX", L"PsychoVAdaptiveAnchor", c.psychov_adaptive_anchor);
     write_ini_float(ini.c_str(), L"RenoDX", L"PsychoVBackgroundAnchor", c.psychov_background_anchor);
@@ -1226,9 +1257,9 @@ void load_config() {
             const float ini_ui = read_ini_float(ini.c_str(), L"RenoDX", L"UiNits", 0.0f);
             g_cfg.ui_nits = (ini_ui <= 0.5f) ? 0.0f : std::clamp(ini_ui, 50.0f, 500.0f);
             const float ini_wc = read_ini_float(ini.c_str(), L"RenoDX", L"WhiteClip", 0.0f);
-            g_cfg.white_clip = (ini_wc <= 0.5f) ? 0.0f : std::clamp(ini_wc, 4.0f, 50.0f);
+            g_cfg.white_clip = (ini_wc <= 0.5f) ? 0.0f : std::clamp(ini_wc, 1.0f, 500.0f);
             const float ini_sh = read_ini_float(ini.c_str(), L"RenoDX", L"ShoulderStart", 0.0f);
-            g_cfg.shoulder_start = (ini_sh <= 0.05f) ? 0.0f : std::clamp(ini_sh, 0.15f, 0.80f);
+            g_cfg.shoulder_start = (ini_sh <= 0.05f) ? 0.0f : std::clamp(ini_sh, 0.15f, 0.85f);
             g_cfg.exposure = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Exposure", 1.0f), 0.0f, 2.0f);
             g_cfg.highlights = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Highlights", 1.0f), 0.0f, 2.0f);
             g_cfg.shadows = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Shadows", 1.0f), 0.0f, 2.0f);
@@ -1237,8 +1268,16 @@ void load_config() {
             g_cfg.highlight_saturation = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"HighlightSaturation", 1.0f), 0.0f, 2.0f);
             g_cfg.blowout = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Blowout", 0.0f), 0.0f, 1.0f);
             g_cfg.flare = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"Flare", 0.0f), 0.0f, 1.0f);
-            g_cfg.hue_correction = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"HueCorrection", 0.75f), 0.0f, 1.0f);
+            g_cfg.hue_correction = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"HueCorrection", 1.0f), 0.0f, 1.0f);
             g_cfg.color_grade_strength = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"ColorGradeStrength", 1.0f), 0.0f, 1.0f);
+            g_cfg.hue_processor = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"RenoDX", L"HueProcessor", 0, ini.c_str())), 0, 2);
+            g_cfg.scaling_method = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"RenoDX", L"ScalingMethod", 0, ini.c_str())), 0, 2);
+            g_cfg.blowout_restoration = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"BlowoutRestoration", 0.0f), 0.0f, 1.0f);
+            g_cfg.grade_hue_correction = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"GradeHueCorrection", 0.0f), 0.0f, 1.0f);
+            g_cfg.grade_chroma_correction = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"GradeChromaCorrection", 0.0f), 0.0f, 1.0f);
+            g_cfg.bypass_lut2 = GetPrivateProfileIntW(L"RenoDX", L"BypassLut2", 1, ini.c_str()) != 0 ? 1 : 0;
+            g_cfg.gamma_correction = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"RenoDX", L"GammaCorrection", 0, ini.c_str())), 0, 2);
+            g_cfg.working_color_space = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"RenoDX", L"WorkingColorSpace", 1, ini.c_str())), 0, 2);
             g_cfg.psychov_cone_response_exponent = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"PsychoVConeResponseExponent", 1.0f), 0.1f, 4.0f);
             g_cfg.psychov_adaptive_anchor = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"PsychoVAdaptiveAnchor", 0.18f), 0.001f, 4.0f);
             g_cfg.psychov_background_anchor = std::clamp(read_ini_float(ini.c_str(), L"RenoDX", L"PsychoVBackgroundAnchor", 0.18f), 0.001f, 4.0f);
@@ -2847,8 +2886,16 @@ void apply_preset(Config &c, int preset_id) {
     c.highlight_saturation = 1.0f;
     c.blowout = 0.0f;
     c.flare = 0.0f;
-    c.hue_correction = 0.75f;
+    c.hue_correction = 1.0f;
     c.color_grade_strength = 1.0f;
+    c.hue_processor = 0;
+    c.scaling_method = 0;
+    c.blowout_restoration = 0.0f;
+    c.grade_hue_correction = 0.0f;
+    c.grade_chroma_correction = 0.0f;
+    c.bypass_lut2 = 1;
+    c.gamma_correction = 0;
+    c.working_color_space = 1;
     c.screen_gradient_strength = 0.0f;
     switch (preset_id) {
         case 0: // Reference (RenoDRT)
@@ -2928,7 +2975,7 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     const bool ui_synced = g_hdr_applied.load(std::memory_order_relaxed) && pq_psos > 0u && (ui_psos > 0u || planes_ui_draws > 0u);
 
     // Status Banner
-    ImGui::Text("RenoDX HDR v1.5.0 (larp-hdr.addon64)");
+    ImGui::Text("RenoDX HDR v1.6.0 (larp-hdr.addon64)");
     ImGui::Separator();
 
     if (sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || sc_cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
@@ -3036,12 +3083,12 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
         if (ImGui::CollapsingHeader("Tone Mapping & Brightness", ImGuiTreeNodeFlags_DefaultOpen)) {
             static const char *kTmNames[] = {
                 "Vanilla+ (Native)",
-                "RenoDRT (Recommended)",
-                "ACES Filmic",
-                "DICE / Frostbite",
-                "Reinhard",
-                "Neutwo (Smooth Perceptual)",
-                "Exponential Rolloff",
+                "RenoDRT (Official Daniele)",
+                "ACES (Official RRT+ODT)",
+                "DICE (Official)",
+                "Reinhard (RenoDRT-Reinhard)",
+                "Neutwo (RenoDRT-Neutwo)",
+                "Exponential Rolloff (Official)",
                 "PsychoV35"
             };
             if (ImGui::Combo("Tone Mapper", &g_cfg.tone_map_type, kTmNames, 8)) {
@@ -3087,36 +3134,40 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
             }
 
             if (g_cfg.tone_map_type != 7) {
-                float sh_pct = (g_cfg.shoulder_start > 0.05f) ? (g_cfg.shoulder_start * 100.0f) : 45.0f;
-                const char *sh_fmt = (g_cfg.shoulder_start > 0.05f) ? "%.0f%% of Peak" : "Curve Default (drag to set)";
-                if (ImGui::SliderFloat("Shoulder Start", &sh_pct, 15.0f, 80.0f, sh_fmt)) {
-                    g_cfg.shoulder_start = sh_pct * 0.01f;
-                    live_changed = true;
-                }
-                if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Applies to RenoDRT, ACES, DICE, Reinhard, and Exponential Rolloff (ignored by Vanilla+ and Neutwo).");
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Auto##sh")) {
-                    g_cfg.shoulder_start = 0.0f;
-                    live_changed = save_ini = true;
+                if (g_cfg.tone_map_type == 3 || g_cfg.tone_map_type == 6) {
+                    float sh_pct = (g_cfg.shoulder_start > 0.05f) ? (g_cfg.shoulder_start * 100.0f) : 50.0f;
+                    const char *sh_fmt = (g_cfg.shoulder_start > 0.05f) ? "%.0f%% of Peak" : "Curve Default (drag to set)";
+                    if (ImGui::SliderFloat("Shoulder Start", &sh_pct, 15.0f, 85.0f, sh_fmt)) {
+                        g_cfg.shoulder_start = sh_pct * 0.01f;
+                        live_changed = true;
+                    }
+                    if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Applies to DICE and Exponential Rolloff.");
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Auto##sh")) {
+                        g_cfg.shoulder_start = 0.0f;
+                        live_changed = save_ini = true;
+                    }
                 }
 
-                float wc_ui = (g_cfg.white_clip > 0.5f) ? g_cfg.white_clip : 10.0f;
-                const char *wc_fmt = (g_cfg.white_clip > 0.5f) ? "%.1fx PW" : "Curve Default (drag to set)";
-                if (ImGui::SliderFloat("White Clip", &wc_ui, 4.0f, 50.0f, wc_fmt)) {
-                    g_cfg.white_clip = wc_ui;
-                    live_changed = true;
-                }
-                if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Scene luminance (in multiples of Paper White) mapped to Peak.\nApplies to RenoDRT, ACES, Reinhard, and Neutwo.");
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Auto##wc")) {
-                    g_cfg.white_clip = 0.0f;
-                    live_changed = save_ini = true;
+                if (g_cfg.tone_map_type == 1 || g_cfg.tone_map_type == 4 || g_cfg.tone_map_type == 5 || g_cfg.tone_map_type == 6) {
+                    float wc_ui = (g_cfg.white_clip > 0.5f) ? g_cfg.white_clip : 100.0f;
+                    const char *wc_fmt = (g_cfg.white_clip > 0.5f) ? "%.0f" : "RenoDX Default (100)";
+                    if (ImGui::SliderFloat("White Clip", &wc_ui, 1.0f, 200.0f, wc_fmt)) {
+                        g_cfg.white_clip = wc_ui;
+                        live_changed = true;
+                    }
+                    if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Official RenoDX white clip (default 100).\nApplies to RenoDRT (Daniele/Reinhard/Neutwo) and Exponential Rolloff.");
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Auto##wc")) {
+                        g_cfg.white_clip = 0.0f;
+                        live_changed = save_ini = true;
+                    }
                 }
             }
 
@@ -3195,6 +3246,56 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
                 if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("Smoothly lowers residual raised black floor toward true 0.0000 OLED black without hard shadow crushing.");
+                }
+
+                if (g_cfg.tone_map_type != 0) {
+                    ImGui::Spacing();
+                    if (ImGui::CollapsingHeader("RenoDX Advanced (Official)")) {
+                        static const char *kLut2ModeNames[] = {
+                            "UpgradeToneMap (Preserve LUT2 ACES Look)",
+                            "Bypass LUT2 (Direct LUT1, Recommended)"
+                        };
+                        if (ImGui::Combo("LUT2 Pipeline Mode", &g_cfg.bypass_lut2, kLut2ModeNames, 2)) {
+                            live_changed = save_ini = true;
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Bypass LUT2 (Recommended) feeds LUT1's scene-linear BT.709 creative grade straight into the selected tone mapper without double-applying LUT2's ACES curve.\nUpgradeToneMap preserves LUT2's ACES shadows/midtones while recovering uncompressed HDR highlights.");
+                        }
+
+                        static const char *kScaleNames[] = {"Luminance (By-Y)", "Per-Channel", "Max-Channel"};
+                        if (ImGui::Combo("Scaling Method", &g_cfg.scaling_method, kScaleNames, 3)) {
+                            live_changed = save_ini = true;
+                        }
+
+                        static const char *kHueProcNames[] = {"OKLab", "ICtCp", "darktable UCS"};
+                        if (ImGui::Combo("Hue Processor", &g_cfg.hue_processor, kHueProcNames, 3)) {
+                            live_changed = save_ini = true;
+                        }
+
+                        static const char *kWorkCsNames[] = {"BT.709", "BT.2020 (Wide Gamut)", "AP1 (ACEScg)"};
+                        if (ImGui::Combo("Working Color Space", &g_cfg.working_color_space, kWorkCsNames, 3)) {
+                            live_changed = save_ini = true;
+                        }
+
+                        static const char *kGammaNames[] = {"None (Native Linear)", "2.2", "2.4"};
+                        if (ImGui::Combo("Gamma Correction", &g_cfg.gamma_correction, kGammaNames, 3)) {
+                            live_changed = save_ini = true;
+                        }
+
+                        if (g_cfg.bypass_lut2 == 0) {
+                            if (ImGui::SliderFloat("Blowout Restoration (Grade)", &g_cfg.blowout_restoration, 0.0f, 1.0f, "%.2f")) live_changed = true;
+                            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("RenoDX ApplyPerChannelCorrection: restores highlight chrominance lost in LUT2's ACES rolloff.");
+                            }
+
+                            if (ImGui::SliderFloat("Grade Hue Correction", &g_cfg.grade_hue_correction, 0.0f, 1.0f, "%.2f")) live_changed = true;
+                            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+                            if (ImGui::SliderFloat("Grade Chrominance Correction", &g_cfg.grade_chroma_correction, 0.0f, 1.0f, "%.2f")) live_changed = true;
+                            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+                        }
+                    }
                 }
             } else {
                 ImGui::Spacing();
@@ -3278,10 +3379,18 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
                 g_cfg.highlight_saturation = 1.0f;
                 g_cfg.blowout = 0.0f;
                 g_cfg.flare = 0.0f;
-                g_cfg.hue_correction = 0.75f;
+                g_cfg.hue_correction = 1.0f;
                 g_cfg.color_grade_strength = 1.0f;
                 g_cfg.white_clip = 0.0f;
                 g_cfg.shoulder_start = 0.0f;
+                g_cfg.hue_processor = 0;
+                g_cfg.scaling_method = 0;
+                g_cfg.blowout_restoration = 0.0f;
+                g_cfg.grade_hue_correction = 0.0f;
+                g_cfg.grade_chroma_correction = 0.0f;
+                g_cfg.bypass_lut2 = 1;
+                g_cfg.gamma_correction = 0;
+                g_cfg.working_color_space = 1;
                 g_cfg.psychov_cone_response_exponent = 1.0f;
                 g_cfg.psychov_adaptive_anchor = 0.18f;
                 g_cfg.psychov_background_anchor = 0.18f;
@@ -3339,7 +3448,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         case DLL_PROCESS_ATTACH:
             if (!reshade::register_addon(hinst)) return FALSE;
             load_config();
-            log_info("Loaded larp-hdr RenoDX v1.5.0 (mode=%d, tm_hook=%d, tm_type=%d)",
+            log_info("Loaded larp-hdr RenoDX v1.6.0 (mode=%d, tm_hook=%d, tm_type=%d)",
                      g_cfg.mode, g_cfg.enable_tonemapper_hook, g_cfg.tone_map_type);
             install_larp_hdr_hook();
             reshade::register_event<reshade::addon_event::init_device>(on_init_device);

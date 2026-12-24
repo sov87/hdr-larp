@@ -69,19 +69,34 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 -------------------------------------------------------------------------------
-3. RenoDX Tone Mapping Methodology & Design Inspiration
+3. RenoDX HLSL Shader Library (`src/hdr_shaders/`)
 -------------------------------------------------------------------------------
 Source:  https://github.com/clshortfuse/renodx
-License: MIT License
+License: MIT License (full license text in `src/hdr_shaders/RENODX_LICENSE.txt`)
 Copyright (c) 2023-2026 Carlos Lopez (clshortfuse) and RenoDX Contributors
 
-The pre-UI HDR tone-mapping workflow, RenoDRT/ACES/DICE/Reinhard calibration
-pipeline, and grading parameter conventions used in `hdr-larp` are inspired by
-and credited to the RenoDX project.
+The official RenoDX HLSL shader library (`tonemap.hlsl`, `draw.hlsl`,
+`color.hlsl`, `colorgrade.hlsl`, `colorcorrect.hlsl`, `lut.hlsl`, `math.hlsl`,
+`color/*`, `math/*`, `tonemap/*`, and `test35.hlsl`) is included in
+`src/hdr_shaders/` under the MIT License.
 
-The PsychoV35 `test35.hlsl` shader and its required RenoDX color/math helper
-shaders are included in `src/hdr_shaders/`. They are licensed under the MIT
-License. Copyright (c) 2026 Carlos Lopez.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 -------------------------------------------------------------------------------
 4. `larp` & `DropItLikeItsHot` (`src/hdr_shaders/7c649c422f6208e4.pixel.hlsl`)

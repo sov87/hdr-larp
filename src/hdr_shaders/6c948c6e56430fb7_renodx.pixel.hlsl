@@ -113,7 +113,7 @@ float4 main(PSInput input) : SV_Target0
         isnan(src.b) ? 0.0f : clamp(src.b, -65504.0f, 65504.0f)
     );
     bool preserve_signed_ap1 = (xfer_mode >= 2u) && (rdx_flags > 0.5f) &&
-                               ((int)round(rdx_tone_map_type) == 7);
+                               ((int)round(rdx_tone_map_type) >= 1);
     // When both 6c948c6e and 886e627b are hooked in HDR mode (rdx_ui_flags > 0.5),
     // bypass cb1 black_pt (0.04 nits) & integer-truncated contrast_s while preserving gain (fades).
     float3 c;
