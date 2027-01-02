@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -111,7 +112,15 @@ enum ShaderKind : uint8_t {
     kShaderUiHdr          = 2,
     kShaderLarpPlanesUi   = 3,
     kShaderLarpPlanesBase = 4,
+    kShaderTequilaScreen  = 5, // native Tequila/Darner: lays the interface plane over the finished picture (screen.hlsl)
+    kShaderCnfPlanes      = 6, // CNF 2: the same job in its present pass
 };
+
+// The host's own compositors: steered through their root constants, with no b13/space50 to bind
+constexpr bool is_host_compositor(uint8_t kind) {
+    return kind == kShaderLarpPlanesUi || kind == kShaderLarpPlanesBase || kind == kShaderTequilaScreen ||
+           kind == kShaderCnfPlanes;
+}
 
 struct Config {
     // Display / Swapchain
@@ -177,6 +186,9 @@ enum ShaderAbi : uint8_t {
     kAbiLmbUldc       = 1, // b0/b1 space3 flat tables, packed shifts, global s0..s26 (s2/s3/s0)
     kAbiLmbT252       = 2, // b0/space0 (compact ud[0]), t252 packed shifts (no t253), global s0..s26
     kAbiVodkaPromoted = 3, // b128..b130/t128..t130 space1 + t0..tN space2 promoted bindings, s0..s2
+    kAbiTequilaPromoted = 4, // PS_Composite only: as Vodka, plus the B+160 vignette LUT at t6 (later tN are one higher)
+    kAbiLmbPc         = 5, // LMB 0.9+ PC bindless: universal root (b0..b14, b13/space50 built in), view IDs in b4/b5 or t0..t20 space4
+    kAbiCnf           = 6, // CNF 2: root CBVs b1..b16 space100, view IDs in b1/b2, samplers from the heap; our constants borrow b13/space100
 };
 
 struct LayoutInfo {
@@ -212,6 +224,8 @@ struct AtomicTrackedPso {
     std::atomic<uint8_t>  pw_word{1};
     std::atomic<uint8_t>  flags_word{2};
     std::atomic<uint8_t>  is_root_cbv{0};
+    std::atomic<uint8_t>  is_fallback{0}; // kShaderTequilaScreen of an unknown version
+    std::atomic<uint8_t>  borrows_cbv{0}; // kAbiCnf: param_index is a root CBV of the host's, restored after each draw
 };
 
 // Per-command-list active tracked PSO state attached directly via ReShade private data (fixes M1:
@@ -223,12 +237,18 @@ struct __declspec(uuid("4a9f2d81-7b3e-4c19-9f5a-8d2e1b6c3a40")) ActiveCmdPso {
     uint8_t  pw_word = 1;
     uint8_t  flags_word = 2;
     bool     is_root_cbv = false;
+    bool     is_fallback = false;
+    bool     borrows_cbv = false;
     bool     active = false;
+    // kAbiCnf: what the host last bound at b13/space100 on this command list
+    uint64_t host_cbv_layout = 0;
+    reshade::api::buffer_range host_cbv{};
 };
 
 struct PlanesLayoutInfo {
     uint32_t param_index = UINT32_MAX;
     uint32_t word_count = 0;
+    bool     is_cnf = false; // CNF 2's present pass: 22 constants and a table of t0..t3
 };
 
 // Global state
@@ -274,6 +294,22 @@ std::atomic<uint64_t> g_comp_draw_count{0};
 std::atomic<uint64_t> g_pq_draw_count{0};
 std::atomic<uint64_t> g_ui_draw_count{0};
 std::atomic<uint64_t> g_planes_ui_draw_count{0};
+std::atomic<bool> g_lmb_pc_unknown{false};
+std::atomic<bool> g_cnf_unknown{false};
+std::atomic<bool> g_cnf_planes_rejected_logged{false};
+std::atomic<uint32_t> g_cnf_cbv_param{UINT32_MAX}; // root parameter of b13/space100 in CNF's root signature
+// An interface compositor that looks like Tequila's or Darner's but whose hash is not known: judged by its constants at each draw
+enum TqFallback : uint8_t {
+    kTqFallbackNone      = 0,
+    kTqFallbackCandidate = 1, // its pipeline exists, no interface drawn yet
+    kTqFallbackTequila   = 2, // the constants are as in Tequila: UI Brightness is applied
+    kTqFallbackDarner    = 3, // the same, as in Darner
+    kTqFallbackRejected  = 4, // they are not (or it has another layout): left alone
+};
+std::atomic<uint8_t> g_tq_fallback{kTqFallbackNone};
+std::atomic<bool> g_tequila_screen_unknown{false};
+std::atomic<bool> g_tq_fallback_active_logged{false};
+std::atomic<bool> g_tq_fallback_rejected_logged{false};
 std::atomic<uint32_t> g_detected_heap_view_slot{606783u};
 std::atomic<bool>     g_host_no_gradient{false};
 std::atomic<bool>     g_host_no_overlay{false};
@@ -301,6 +337,8 @@ uint64_t fnv1a64(const void *data, size_t size) {
     }
     return h;
 }
+
+void log_warn(const char *fmt, ...);
 
 uint32_t read_u32_le(const uint8_t *p) {
     uint32_t v = 0;
@@ -349,8 +387,124 @@ bool matches_pq_dxbc_signature(const void *code, size_t code_size) {
            matches_ps_dxbc_signature(code, code_size, 7000u, 24000u, kPqLmbDxcIsg1Hash, kPqDxcOsg1Hash);
 }
 
+// CNF 2's PQ output (6500 bytes) and HDR UI (4728 bytes) share this signature with each other and with other blits;
+// their layout fingerprint tells them apart.
+bool matches_cnf_blit_dxbc_signature(const void *code, size_t code_size) {
+    return matches_ps_dxbc_signature(code, code_size, 4000u, 24000u, kPqLmbDxcIsg1Hash, kPqDxcOsg1Hash);
+}
+
 bool matches_ui_dxbc_signature(const void *code, size_t code_size) {
     return matches_ps_dxbc_signature(code, code_size, 4000u, 16000u, kUiIsg1Hash, kUiOsg1Hash);
+}
+
+// Native Tequila's and Darner's present pass (native/crates/{tequila,darner}-pc/shaders/screen.hlsl, `texel`). It is ours to steer through its root
+// constants only: the program itself also does letterboxing, HUD scaling, exposure and tint, so it is never replaced.
+struct TequilaScreenEntry {
+    size_t   size;
+    uint64_t hash;
+    uint8_t  word_count; // root constants at b0
+};
+constexpr TequilaScreenEntry kKnownTequilaScreens[] = {
+    {13048u, 0xB7084A701A0BDD5DULL, 21u}, // Tequila 0.8.0 to 0.8.2-rc3
+    {13860u, 0x47496AB04F1487BDULL, 21u}, // Tequila 0.8.2-rc4
+    {13976u, 0xB01E0C7F93D0F2E6ULL, 23u}, // Tequila 0.8.2-rc5 to 0.8.3-rc2 (the radar's extent appended)
+    {23060u, 0x428FEA4E63F0C714ULL, 23u}, // Tequila 1.0.0 to 1.1.0 (RenoDX.4; the same constants)
+    {24676u, 0xE77C5E692B1B28C9ULL, 23u}, // Tequila 1.2.0-rc1 to 2.0.0-rc1 (the same constants; `shines` is negative for linear blending)
+    {9432u,  0x7FC3E8DBC7DFCE96ULL, 19u}, // Darner v2026.12.25.01 to v2026.12.28.01
+};
+constexpr uint64_t kTequilaScreenIsg1Hash = 0xBC2963B832ED7E9FULL; // SV_Position alone
+constexpr uint64_t kTequilaScreenEdgesIsg1Hash = 0x7D01B9B0013DE282ULL; // SV_Position, EDGES float2 (since Tequila 1.2.0-rc1)
+constexpr uint64_t kTequilaScreenOsg1Hash = 0x55E011B9D35F6FBBULL; // SV_Target float4
+
+// Words of that pass's root constants, and the bits of `what`
+constexpr uint32_t kTqWordWhat   = 2u;
+constexpr uint32_t kTqWordWhite  = 3u;  // nits of the interface's white (blended as PQ codes); 0: an SDR window
+// The same where the interface is laid over the picture as light (Tequila alone; Darner's tint is here). Since 1.2.0-rc1 the sign selects the
+// blend mode (negative: linear coverage) and the magnitude is the nits.
+constexpr uint32_t kTqWordShines = 16u;
+constexpr uint32_t kTqWordOrdinary = 15u; // always 203 in Tequila
+constexpr uint32_t kTqWordsWithLight = 21u;
+constexpr uint32_t kDarnerWords      = 19u;
+constexpr uint32_t kTqCovered       = 1u;  // there is an interface plane
+constexpr uint32_t kTqUnderIsPlain  = 2u;  // the picture itself is SDR and brought to `white` as well
+constexpr uint32_t kTqOverIsPlain   = 4u;
+constexpr uint32_t kTqInLight       = 32u;
+constexpr uint32_t kTqKnownBits     = 255u; // up to LUT_GRADED (1.0.0)
+constexpr uint32_t kDarnerKnownBits = 7u;   // its only ones: the first three
+constexpr uint32_t kTqRenoDx        = 64u; // Tequila's own "RenoDX HDR": `white` is also the paper white of its roll-off; since 1.0.0 the interface's is `shines`
+
+// CNF 2's present pass. It lays the planes over each other and is steered through its root constants: two rectangles (words 0 to 7), their
+// texture coordinates (8 to 15), then the words below and a pixel's size (20, 21).
+constexpr uint64_t kCnfPlanesIsg1Hash    = 0x61C0930780791A87ULL; // SV_Position, TEXCOORD0 float2
+constexpr uint64_t kCnfPlanesOsg1Hash    = 0x55E011B9D35F6FBBULL; // SV_Target0
+constexpr uint64_t kCnfPlanesFgOsg1Hash  = 0x6FD72AFEE80F0421ULL; // SV_Target0 and 1 (frame generation)
+constexpr uint32_t kCnfPlanesWords       = 22u;
+constexpr uint32_t kCnfPlanesViews       = 4u;
+constexpr uint32_t kCnfPlanesWordCount   = 16u; // number of planes; the second is the interface
+constexpr uint32_t kCnfPlanesWordBaseSdr = 17u; // 1: the picture is SDR and is converted with `white` too
+constexpr uint32_t kCnfPlanesWordUiSdr   = 18u; // 1: the same for the interface
+constexpr uint32_t kCnfPlanesWordWhite   = 19u; // nits
+
+bool matches_cnf_planes_ps(const void *code, size_t code_size) {
+    return matches_ps_dxbc_signature(code, code_size, 3000u, 32768u, kCnfPlanesIsg1Hash, kCnfPlanesOsg1Hash) ||
+           matches_ps_dxbc_signature(code, code_size, 3000u, 32768u, kCnfPlanesIsg1Hash, kCnfPlanesFgOsg1Hash);
+}
+
+enum class TqMatch { No, Known, Fallback };
+
+TqMatch match_tequila_screen_ps(const void *code, size_t code_size, uint32_t layout_words) {
+    if (!matches_ps_dxbc_signature(code, code_size, 6000u, 131072u, kTequilaScreenIsg1Hash, kTequilaScreenOsg1Hash) &&
+        !matches_ps_dxbc_signature(code, code_size, 6000u, 131072u, kTequilaScreenEdgesIsg1Hash, kTequilaScreenOsg1Hash)) return TqMatch::No;
+    const uint64_t h = fnv1a64(code, code_size);
+    for (const auto &entry : kKnownTequilaScreens) {
+        if (code_size == entry.size && h == entry.hash && layout_words == entry.word_count) return TqMatch::Known;
+    }
+    // Both have only ever appended constants since. Fewer: another host's full-screen pass, such as CNF 2's downscaler (16).
+    if (layout_words < kDarnerWords) return TqMatch::No;
+    g_tq_fallback.store(kTqFallbackCandidate, std::memory_order_relaxed);
+    if (!g_tequila_screen_unknown.exchange(true, std::memory_order_relaxed)) {
+        log_warn("Host interface compositor looks like Tequila's or Darner's but is an unknown version (size=%zu, hash=0x%016llX, %u constants); using the fallback: UI Brightness is applied if its constants are as expected.",
+                 code_size, static_cast<unsigned long long>(h), layout_words);
+    }
+    return TqMatch::Fallback;
+}
+
+// Whose constants those of an unknown version are: as Tequila has had them from 0.8.0 to 2.0.0-rc1, or Darner since v2026.12.25.01.
+// kTqFallbackRejected: neither's.
+TqFallback recognize_tequila_words(const uint32_t *words, uint32_t count) {
+    const auto value = [words](uint32_t i) {
+        float v = 0.0f;
+        std::memcpy(&v, &words[i], sizeof(v));
+        return v;
+    };
+    const auto within = [&value](uint32_t i, float least, float most) { // (false for a NaN)
+        const float v = value(i);
+        return v >= least && v <= most;
+    };
+    const auto nits_or_none = [&within](uint32_t i) { return within(i, 0.0f, 0.0f) || within(i, 40.0f, 2000.0f); };
+
+    // Both alike
+    if (count < kDarnerWords) return kTqFallbackRejected;
+    if (!within(4u, 1.0f, 32768.0f) || !within(5u, 1.0f, 32768.0f)) return kTqFallbackRejected; // the picture's size
+    if (!within(6u, 0.001f, 1000.0f)) return kTqFallbackRejected; // what its light is multiplied by
+    if (!within(7u, 0.01f, 1.0f)) return kTqFallbackRejected;     // how much of the width the interface takes
+    if (!nits_or_none(kTqWordWhite)) return kTqFallbackRejected;
+
+    const uint32_t what = words[kTqWordWhat];
+    if (count >= kTqWordsWithLight && within(kTqWordOrdinary, 203.0f, 203.0f)) { // fixed in Tequila's source
+        const bool shines_ok = within(kTqWordShines, 40.0f, 2000.0f) || within(kTqWordShines, -2000.0f, -40.0f);
+        if ((what & ~kTqKnownBits) != 0u || !within(20u, 1.0f, 10000.0f)) return kTqFallbackRejected; // (20: the screen's peak)
+        if (!shines_ok && ((what & kTqInLight) != 0u || value(kTqWordShines) != 0.0f)) return kTqFallbackRejected;
+        return kTqFallbackTequila;
+    }
+    // Darner: that word is nought, and its tint leaves the luminance of grey as it is (by BT.2020's weights on a screen in HDR).
+    if (words[kTqWordOrdinary] != 0u || (what & ~kDarnerKnownBits) != 0u) return kTqFallbackRejected;
+    for (uint32_t i = 16u; i <= 18u; ++i) {
+        if (!within(i, 0.1f, 10.0f)) return kTqFallbackRejected;
+    }
+    const float grey = 0.2627f * value(16u) + 0.6780f * value(17u) + 0.0593f * value(18u);
+    if (value(kTqWordWhite) > 0.0f && std::fabs(grey - 1.0f) > 0.001f) return kTqFallbackRejected;
+    return kTqFallbackDarner;
 }
 
 // Match larp's host 2-plane UI compositor pixel shader (SM 5.x SHEX/SHDR with ST.2084 PQ + BT.709->BT.2020 constants)
@@ -463,6 +617,11 @@ struct DxilAnalysis {
     bool has_lmb_space2_cbv = false;
     bool has_lmb_space4 = false;
     bool uses_resource_heap = false;
+    bool has_discard = false;     // promoted space1/space2 ABI only
+    bool has_vignette_lut = false; // promoted space1/space2 ABI only: B+160 bound at t6 (Tequila)
+    bool has_pc_ids = false;      // LMB 0.9+ PC bindless: b5/space0 pass ID block + heap indexing
+    bool has_cnf_ids = false;     // CNF 2: b2/space100 view ID block + heap indexing
+    uint64_t pc_fingerprint = 0;  // PC bindless and CNF only: lmb_pc_fingerprint() of build_renodx_shader.py
     uint32_t vodka_3d_mask = 0;
     uint32_t heap_view_slot = 0;
 };
@@ -527,6 +686,7 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
     const uint8_t *bc = nullptr;
     size_t bc_sz = 0;
     uint32_t psv_sampler_count = 0;
+    std::set<uint32_t> cnf_cbvs;
     for (uint32_t i = 0; i < chunk_count; ++i) {
         const uint32_t off = read_u32_le(b + 32u + i * 4u);
         if (off + 8u > code_size) continue;
@@ -556,9 +716,14 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                         const uint32_t kind  = read_u32_le(b + at);
                         const uint32_t space = read_u32_le(b + at + 4u);
                         const uint32_t lo    = read_u32_le(b + at + 8u);
-                        if (kind == 2u && space == 3u && lo == 0u) out.has_space3_a = true;
+                        if (kind == 2u && space == 100u) {
+                            cnf_cbvs.insert(lo);
+                            if (lo == 2u) out.has_cnf_ids = true;
+                        }
+                        else if (kind == 2u && space == 3u && lo == 0u) out.has_space3_a = true;
                         else if (kind == 2u && space == 3u && lo == 1u) out.has_space3_b = true;
                         else if (kind == 2u && space == 50u && lo == 13u) out.has_b13_s50 = true;
+                        else if (kind == 2u && space == 0u && lo == 5u) out.has_pc_ids = true;
                         else if (kind == 2u && space == 1u && lo == 128u) out.has_vk_cb128 = true;
                         else if (kind == 2u && space == 2u) out.has_lmb_space2_cbv = true;
                         else if (kind == 4u && space == 1u && lo == 252u) out.has_t252 = true;
@@ -575,7 +740,15 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
             }
         }
     }
+    out.has_cnf_ids = out.has_cnf_ids && out.uses_resource_heap;
+    out.has_pc_ids = out.has_pc_ids && out.uses_resource_heap && !out.has_cnf_ids;
+    const bool track_ids = out.has_pc_ids || out.has_cnf_ids;
     if (!bc || bc_sz < 4u) return out;
+
+    // dxc writes a zero integer as CST_CODE_NULL and ResBind / ResourceProperties as abbreviated arrays; larp-shader's own
+    // writer does neither. dxc also keeps these constants in the function's own block. Decode all of it for the promoted
+    // ABI, where Tequila mixes hand-written (dxc) and translated programs, and for CNF, where every program is dxc's.
+    const bool promoted_abi = (out.has_vk_cb128 && out.has_vk_space2) || out.has_cnf_ids;
 
     DxilBitReader r{bc, bc_sz * 8u, 0, false};
     std::unordered_map<uint32_t, std::vector<std::vector<BcAbbrevOp>>> block_info_abbrevs;
@@ -605,6 +778,10 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
     std::unordered_map<int64_t, uint32_t> vk_s2_handle_reg;
     std::unordered_map<int64_t, uint32_t> lmb_s4_handle_reg;
     std::unordered_map<int64_t, uint32_t> sampler_handle_reg;
+    // PC bindless and CNF: where each view's ID comes from, as (bank << 24) | (dword or register << 8); bank 0x54 is t<n>
+    // space4, 0x53 a fixed slot of the sampler heap, 0x52 a constant bank itself (the last two in CNF only)
+    std::unordered_map<int64_t, uint32_t> pc_cbv_resbind, pc_cbv_handle, pc_load, pc_id, pc_handle, pc_kind;
+    std::set<uint32_t> pc_views;
     std::unordered_map<int64_t, bool> tex2d_handles;
     std::unordered_map<int64_t, bool> tex3d_handles;
     uint32_t vodka_3d_mask = 0;
@@ -713,10 +890,13 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                             const uint64_t n = r.vbr(6);
                             if (oi + 1 >= ops.size() || n > 65536) { r.eof = true; return; }
                             const auto &eop = ops[++oi];
+                            const bool keep = promoted_abi && cur_bid == 11 && n <= 4u;
                             for (uint64_t k = 0; k < n && !r.eof; ++k) {
-                                if (eop.kind == 1u) r.read(eop.arg);
-                                else if (eop.kind == 2u) r.vbr(eop.arg);
-                                else if (eop.kind == 4u) r.read(6);
+                                uint64_t v = 0;
+                                if (eop.kind == 1u) v = r.read(eop.arg);
+                                else if (eop.kind == 2u) v = r.vbr(eop.arg);
+                                else if (eop.kind == 4u) v = r.read(6);
+                                if (keep) rec.push_back(v);
                             }
                         } else if (op.kind == 4u) rec.push_back(r.read(6));
                         else if (op.kind == 5u) {
@@ -736,10 +916,12 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                 } else if (cur_bid == 11) {
                     if (code != 1u) {
                         const int64_t cur_cid = in_fn ? fn_inst_idx : val_idx;
+                        const bool track_consts = !in_fn || promoted_abi;
+                        if (code == 2u && promoted_abi) small_consts[cur_cid] = 0; // CST_CODE_NULL
                         if (code == 4u && !rec.empty()) {
                             const uint64_t v = rec[0];
                             const int64_t sv = (v & 1ULL) ? -static_cast<int64_t>(v >> 1) : static_cast<int64_t>(v >> 1);
-                            if (!in_fn && sv >= 0 && sv <= 255) {
+                            if (track_consts && sv >= 0 && sv <= 255) {
                                 small_consts[cur_cid] = static_cast<int32_t>(sv);
                             }
                             if (sv == 320) out.has_nmb = true;
@@ -765,7 +947,7 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                             // CST_CODE_FLOAT: exact IEEE-754 float constants (1.6f & 0.9f unique to film grain Noise)
                             if (rec[0] == 0x3FCCCCCDULL) has_const_1_6 = true;
                             else if (rec[0] == 0x3F666666ULL) has_const_0_9 = true;
-                        } else if (code == 7u && !in_fn && (rec.size() == 4u || rec.size() == 2u)) {
+                        } else if (code == 7u && track_consts && (rec.size() == 4u || rec.size() == 2u)) {
                             auto get_sc = [&](uint64_t cid) -> int32_t {
                                 auto it = small_consts.find(static_cast<int64_t>(cid));
                                 return (it != small_consts.end()) ? it->second : -1;
@@ -788,12 +970,19 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                                     lmb_s4_resbind[cur_cid] = static_cast<uint32_t>(r0);
                                 }
                                 // %dx.types.ResBind { i32 reg, i32 reg, i32 0, i8 3 } (Sampler s<reg>, space0)
+                                if (out.has_pc_ids && (r0 == 4 || r0 == 5) && r1 == r0 && r2 == 0 && r3 == 2) {
+                                    pc_cbv_resbind[cur_cid] = static_cast<uint32_t>(r0);
+                                }
+                                if (out.has_cnf_ids && (r0 == 1 || r0 == 2) && r1 == r0 && r2 == 100 && r3 == 2) {
+                                    pc_cbv_resbind[cur_cid] = static_cast<uint32_t>(r0);
+                                }
                                 if (r0 >= 0 && r0 < 32 && r1 == r0 && r2 == 0 && r3 == 3) {
                                     sampler_resbind[cur_cid] = static_cast<uint32_t>(r0);
                                 }
                             } else if (rec.size() == 2u) {
                                 // %dx.types.ResourceProperties { i32 kind, ... } (2=Texture2D, 4=Texture3D)
                                 const int32_t kind_id = get_sc(rec[0]);
+                                if (track_ids && kind_id >= 1 && kind_id <= (out.has_cnf_ids ? 14 : 12)) pc_kind[cur_cid] = static_cast<uint32_t>(kind_id);
                                 if (kind_id == 2) {
                                     resprop_2d[cur_cid] = true;
                                 } else if (kind_id == 4) {
@@ -822,7 +1011,7 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                                 else if (hv_candidate != c) { ++hv_count; }
                             }
                         }
-                    } else if (code == 34u && (!hv_const_ids.empty() || out.has_space3_b || out.has_lmb_space4 || out.has_lmb_space2_cbv || (out.has_vk_cb128 && out.has_vk_space2)) && rec.size() >= 5u) {
+                    } else if (code == 34u && (!hv_const_ids.empty() || out.has_space3_b || out.has_lmb_space4 || out.has_lmb_space2_cbv || track_ids || (out.has_vk_cb128 && out.has_vk_space2)) && rec.size() >= 5u) {
                         // FUNC_CODE_INST_CALL: track b1 space3, Vodka space2, LMB 0.8+ space4/sample, and createHandleFromHeap
                         const size_t fn_pos = (rec[1] & (1ULL << 15)) ? 3u : 2u;
                         const size_t arg_base = fn_pos + 1u;
@@ -832,7 +1021,39 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                             auto it_op = small_consts.find(a0);
                             if (it_op != small_consts.end()) {
                                 const int32_t dxop = it_op->second;
-                                if (dxop == 218) {
+                                if (track_ids) {
+                                    const int64_t a2 = (arg_base + 3u <= rec.size()) ? fn_inst_idx - static_cast<int64_t>(rec[arg_base + 2u]) : -1;
+                                    auto pass_on = [&](std::unordered_map<int64_t, uint32_t> &from, std::unordered_map<int64_t, uint32_t> &to) {
+                                        auto it = from.find(a1);
+                                        if (it != from.end()) to[fn_inst_idx] = uint32_t{it->second};
+                                    };
+                                    if (dxop == 217) { // createHandleFromBinding
+                                        pass_on(pc_cbv_resbind, pc_cbv_handle);
+                                        auto it_t = lmb_s4_resbind.find(a1);
+                                        if (it_t != lmb_s4_resbind.end()) pc_handle[fn_inst_idx] = (0x54u << 24) | (it_t->second << 8);
+                                    } else if (dxop == 59) { // cbufferLoadLegacy
+                                        auto it_h = pc_cbv_handle.find(a1);
+                                        auto it_r = small_consts.find(a2);
+                                        if (it_h != pc_cbv_handle.end() && it_r != small_consts.end())
+                                            pc_load[fn_inst_idx] = (it_h->second << 24) | (static_cast<uint32_t>(it_r->second) << 10);
+                                    } else if (dxop == 40) { // UMin(id, 999999)
+                                        pass_on(pc_id, pc_id);
+                                    } else if (dxop == 218) { // createHandleFromHeap
+                                        auto it_i = pc_id.find(a1);
+                                        auto it_c = out.has_cnf_ids ? small_consts.find(a1) : small_consts.end();
+                                        pc_handle[fn_inst_idx] = (it_i != pc_id.end()) ? it_i->second
+                                                               : (it_c != small_consts.end()) ? ((0x53u << 24) | (static_cast<uint32_t>(it_c->second) << 8))
+                                                               : 0xFF000000u; // unknown source: never matches
+                                    } else if (dxop == 216) { // annotateHandle
+                                        pass_on(pc_cbv_handle, pc_cbv_handle);
+                                        auto it_h = pc_handle.find(a1);
+                                        auto it_k = pc_kind.find(a2);
+                                        if (it_h != pc_handle.end()) pc_views.insert(it_h->second | (it_k != pc_kind.end() ? it_k->second : 0xFFu));
+                                    }
+                                }
+                                if (dxop == 82) {
+                                    out.has_discard = true;
+                                } else if (dxop == 218) {
                                     auto it_hv = hv_const_ids.find(a1);
                                     if (it_hv != hv_const_ids.end()) {
                                         const uint32_t c = it_hv->second;
@@ -904,6 +1125,9 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
                                 }
                             }
                         }
+                    } else if (code == 26u && track_ids && rec.size() >= 2u) {
+                        auto it_l = pc_load.find(fn_inst_idx - static_cast<int64_t>(rec[0]));
+                        if (it_l != pc_load.end() && rec[1] < 4u) pc_id[fn_inst_idx] = it_l->second + (static_cast<uint32_t>(rec[1]) << 8);
                     } else if (code == 26u && out.has_space3_b && rec.size() >= 2u) {
                         // FUNC_CODE_INST_EXTRACTVAL: decode b1 space3 Table B entry = reg * 4 + comp
                         const int64_t agg = fn_inst_idx - static_cast<int64_t>(rec[0]);
@@ -933,10 +1157,32 @@ DxilAnalysis analyze_ps_dxil(const void *code, size_t code_size) {
     parse_block(parse_block, UINT32_MAX, 2u, 0, r.total_bits);
     out.parsed = !r.eof;
     out.vodka_3d_mask = vodka_3d_mask;
-    if (out.has_vk_cb128 && out.has_vk_space2) {
+    if (track_ids) {
+        // LMB 0.9+ PC bindless and CNF: the exact set of view IDs names the program, and proves the replacement reads the same ones.
+        out.has_dm = out.has_nmb = out.has_mlut = out.has_noise = false;
+        if (out.has_cnf_ids) {
+            for (const uint32_t reg : cnf_cbvs) pc_views.insert((0x52u << 24) | (reg << 8) | 13u);
+        }
+        std::vector<uint8_t> words;
+        for (const uint32_t v : pc_views) {
+            for (uint32_t i = 0; i < 4u; ++i) words.push_back(static_cast<uint8_t>(v >> (8u * i)));
+        }
+        out.pc_fingerprint = fnv1a64(words.data(), words.size());
+        for (const auto &layout : out.has_cnf_ids ? kCnfCompositeLayouts : kLmbPcCompositeLayouts) {
+            if (layout.fingerprint != out.pc_fingerprint) continue;
+            out.has_comp_sig = true;
+            out.has_dm = (layout.variant_flags & 1u) != 0u;
+            out.has_nmb = (layout.variant_flags & 2u) != 0u;
+            out.has_mlut = (layout.variant_flags & 4u) != 0u;
+            out.has_noise = (layout.variant_flags & 8u) != 0u;
+        }
+    } else if (out.has_vk_cb128 && out.has_vk_space2) {
         // Vodka 0.8+ Promoted space1/space2 ABI: exact 32-bit Texture3D bitmask identifies all 12 PS_Composite variants
         out.has_dm = out.has_nmb = out.has_mlut = out.has_noise = false;
-        switch (vodka_3d_mask) {
+        // Tequila also binds the B+160 vignette LUT (Texture1D) at t6, below every Texture3D, so its mask is Vodka's
+        // shifted by one. No shifted mask equals an unshifted one; bit 6 (B+192) is set in all of Vodka's.
+        out.has_vignette_lut = (vodka_3d_mask & 0xFFu) == 0x80u;
+        switch (out.has_vignette_lut ? (vodka_3d_mask >> 1u) : vodka_3d_mask) {
             case 0x00010B40u: out.has_comp_sig = true; break;
             case 0x00021340u: out.has_comp_sig = true; out.has_dm = true; break;
             case 0x00021640u: out.has_comp_sig = true; out.has_nmb = true; break;
@@ -2087,6 +2333,7 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
     uint32_t planes_pc_idx = UINT32_MAX;
     uint32_t planes_pc_words = 0;
     bool planes_has_t0 = false;
+    bool planes_has_cnf_views = false;
     auto planes_srv_count_ok = [](uint32_t n) { return n >= 1u && n <= 2u; };
 
     uint32_t b13_param_idx = UINT32_MAX;
@@ -2098,6 +2345,8 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
     bool has_ps_vk_cb128 = false;
     bool has_ps_vk_space2 = false;
     uint32_t ps_static_samplers = 0;
+    uint32_t cnf_cbv_mask = 0; // root CBVs b0..b31 space100
+    uint32_t cnf_b13_idx = UINT32_MAX;
 
     auto inspect_desc = [&](uint32_t idx, reshade::api::shader_stage vis, reshade::api::descriptor_type dtype,
                             uint32_t reg, uint32_t space, uint32_t count, bool is_push_desc) {
@@ -2106,6 +2355,11 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
             reg == 13u && space == 50u) {
             b13_param_idx = idx;
             b13_is_cbv = true;
+            return;
+        }
+        if (is_push_desc && dtype == reshade::api::descriptor_type::constant_buffer && space == 100u && reg < 32u) {
+            cnf_cbv_mask |= 1u << reg;
+            if (reg == 13u) cnf_b13_idx = idx;
             return;
         }
         if (dtype == reshade::api::descriptor_type::constant_buffer && space == 3u && reg == 0u) {
@@ -2121,6 +2375,7 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
             else if (space == 1u && reg == 253u) has_ps_t253 = true;
             else if (space == 2u) has_ps_vk_space2 = true;
             else if (space == 0u && reg == 0u && planes_srv_count_ok(count)) planes_has_t0 = true;
+            else if (space == 0u && reg == 0u && count == kCnfPlanesViews) planes_has_cnf_views = true;
         }
     };
 
@@ -2138,7 +2393,7 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
             } else if ((static_cast<uint32_t>(p.push_constants.visibility) & kPixelBit) != 0u &&
                        p.push_constants.dx_register_index == 0u &&
                        p.push_constants.dx_register_space == 0u &&
-                       p.push_constants.count >= 2u && p.push_constants.count <= 8u) {
+                       p.push_constants.count >= 2u && p.push_constants.count <= 32u) {
                 planes_pc_idx = i;
                 planes_pc_words = p.push_constants.count;
             }
@@ -2184,6 +2439,20 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
         return;
     }
 
+    // CNF 2: the native root signature is already 64 DWORDs, so nothing can be added to it. None of the programs we replace
+    // reads b13/space100; borrow it for the draw.
+    constexpr uint32_t kCnfCbvs = (1u << 1) | (1u << 2) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 13) | (1u << 15) | (1u << 16);
+    if ((cnf_cbv_mask & kCnfCbvs) == kCnfCbvs) {
+        LayoutInfo info{};
+        info.param_index = cnf_b13_idx;
+        info.is_root_cbv = true;
+        info.abi = kAbiCnf;
+        g_cnf_cbv_param.store(cnf_b13_idx, std::memory_order_relaxed);
+        std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
+        g_layout_info[layout.handle] = info;
+        return;
+    }
+
     if (b13_too_small) {
         if (!g_host_b13_too_small.exchange(true, std::memory_order_relaxed)) {
             log_warn("Detected host b13/space50 push constants smaller than %zu DWORDs (e.g. built-in hdr_tonemap enabled). Set hdr_tonemap = off and restart to use larp-hdr.",
@@ -2192,9 +2461,10 @@ void on_init_pipeline_layout(reshade::api::device *device, uint32_t param_count,
         return;
     }
 
-    if (param_count <= 6u && planes_has_t0 && planes_pc_idx != UINT32_MAX) {
+    const bool is_cnf_planes = planes_has_cnf_views && planes_pc_words == kCnfPlanesWords;
+    if (param_count <= 6u && (planes_has_t0 || is_cnf_planes) && planes_pc_idx != UINT32_MAX) {
         std::unique_lock<std::shared_mutex> lock(g_layout_mutex);
-        g_planes_layout_info[layout.handle] = PlanesLayoutInfo{planes_pc_idx, planes_pc_words};
+        g_planes_layout_info[layout.handle] = PlanesLayoutInfo{planes_pc_idx, planes_pc_words, is_cnf_planes};
     }
 }
 
@@ -2207,27 +2477,27 @@ void on_destroy_pipeline_layout(reshade::api::device *, reshade::api::pipeline_l
 
 void select_composite_dxil(uint8_t variant_flags, uint8_t abi, const void *&out_code, size_t &out_size) {
     const uint8_t dm_nmb = variant_flags & 3u;
-#define RDX_PICK_COMP(base) \
+#define RDX_PICK_COMP(base, abi_name) \
     if (variant_flags & 4u) { \
         switch (dm_nmb) { \
-            case 1u: out_code = base##MLUTDM;    out_size = sizeof(base##MLUTDM);    break; \
-            case 2u: out_code = base##MLUTNMB;   out_size = sizeof(base##MLUTNMB);   break; \
-            case 3u: out_code = base##MLUTNMBDM; out_size = sizeof(base##MLUTNMBDM); break; \
-            default: out_code = base##MLUT;      out_size = sizeof(base##MLUT);      break; \
+            case 1u: out_code = base##MLUTDM##abi_name;    out_size = sizeof(base##MLUTDM##abi_name);    break; \
+            case 2u: out_code = base##MLUTNMB##abi_name;   out_size = sizeof(base##MLUTNMB##abi_name);   break; \
+            case 3u: out_code = base##MLUTNMBDM##abi_name; out_size = sizeof(base##MLUTNMBDM##abi_name); break; \
+            default: out_code = base##MLUT##abi_name;      out_size = sizeof(base##MLUT##abi_name);      break; \
         } \
     } else if (variant_flags & 8u) { \
         switch (dm_nmb) { \
-            case 1u: out_code = base##NoiseDM;    out_size = sizeof(base##NoiseDM);    break; \
-            case 2u: out_code = base##NoiseNMB;   out_size = sizeof(base##NoiseNMB);   break; \
-            case 3u: out_code = base##NoiseNMBDM; out_size = sizeof(base##NoiseNMBDM); break; \
-            default: out_code = base##Noise;      out_size = sizeof(base##Noise);      break; \
+            case 1u: out_code = base##NoiseDM##abi_name;    out_size = sizeof(base##NoiseDM##abi_name);    break; \
+            case 2u: out_code = base##NoiseNMB##abi_name;   out_size = sizeof(base##NoiseNMB##abi_name);   break; \
+            case 3u: out_code = base##NoiseNMBDM##abi_name; out_size = sizeof(base##NoiseNMBDM##abi_name); break; \
+            default: out_code = base##Noise##abi_name;      out_size = sizeof(base##Noise##abi_name);      break; \
         } \
     } else { \
         switch (dm_nmb) { \
-            case 1u: out_code = base##DM;    out_size = sizeof(base##DM);    break; \
-            case 2u: out_code = base##NMB;   out_size = sizeof(base##NMB);   break; \
-            case 3u: out_code = base##NMBDM; out_size = sizeof(base##NMBDM); break; \
-            default: out_code = base##Plain; out_size = sizeof(base##Plain); break; \
+            case 1u: out_code = base##DM##abi_name;    out_size = sizeof(base##DM##abi_name);    break; \
+            case 2u: out_code = base##NMB##abi_name;   out_size = sizeof(base##NMB##abi_name);   break; \
+            case 3u: out_code = base##NMBDM##abi_name; out_size = sizeof(base##NMBDM##abi_name); break; \
+            default: out_code = base##Plain##abi_name; out_size = sizeof(base##Plain##abi_name); break; \
         } \
     }
     if (abi == kAbiLmbUldc) {
@@ -2299,8 +2569,56 @@ void select_composite_dxil(uint8_t variant_flags, uint8_t abi, const void *&out_
                 default: out_code = kRenoDxCompPlainVodka; out_size = sizeof(kRenoDxCompPlainVodka); break;
             }
         }
+    } else if (abi == kAbiTequilaPromoted) {
+        if (variant_flags & 4u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompMLUTDMTequila; out_size = sizeof(kRenoDxCompMLUTDMTequila); break;
+                case 2u: out_code = kRenoDxCompMLUTNMBTequila; out_size = sizeof(kRenoDxCompMLUTNMBTequila); break;
+                case 3u: out_code = kRenoDxCompMLUTNMBDMTequila; out_size = sizeof(kRenoDxCompMLUTNMBDMTequila); break;
+                default: out_code = kRenoDxCompMLUTTequila; out_size = sizeof(kRenoDxCompMLUTTequila); break;
+            }
+        } else if (variant_flags & 8u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompNoiseDMTequila; out_size = sizeof(kRenoDxCompNoiseDMTequila); break;
+                case 2u: out_code = kRenoDxCompNoiseNMBTequila; out_size = sizeof(kRenoDxCompNoiseNMBTequila); break;
+                case 3u: out_code = kRenoDxCompNoiseNMBDMTequila; out_size = sizeof(kRenoDxCompNoiseNMBDMTequila); break;
+                default: out_code = kRenoDxCompNoiseTequila; out_size = sizeof(kRenoDxCompNoiseTequila); break;
+            }
+        } else {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompDMTequila; out_size = sizeof(kRenoDxCompDMTequila); break;
+                case 2u: out_code = kRenoDxCompNMBTequila; out_size = sizeof(kRenoDxCompNMBTequila); break;
+                case 3u: out_code = kRenoDxCompNMBDMTequila; out_size = sizeof(kRenoDxCompNMBDMTequila); break;
+                default: out_code = kRenoDxCompPlainTequila; out_size = sizeof(kRenoDxCompPlainTequila); break;
+            }
+        }
+    } else if (abi == kAbiLmbPc) {
+        if (variant_flags & 4u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompMLUTDMLmbPc; out_size = sizeof(kRenoDxCompMLUTDMLmbPc); break;
+                case 2u: out_code = kRenoDxCompMLUTNMBLmbPc; out_size = sizeof(kRenoDxCompMLUTNMBLmbPc); break;
+                case 3u: out_code = kRenoDxCompMLUTNMBDMLmbPc; out_size = sizeof(kRenoDxCompMLUTNMBDMLmbPc); break;
+                default: out_code = kRenoDxCompMLUTLmbPc; out_size = sizeof(kRenoDxCompMLUTLmbPc); break;
+            }
+        } else if (variant_flags & 8u) {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompNoiseDMLmbPc; out_size = sizeof(kRenoDxCompNoiseDMLmbPc); break;
+                case 2u: out_code = kRenoDxCompNoiseNMBLmbPc; out_size = sizeof(kRenoDxCompNoiseNMBLmbPc); break;
+                case 3u: out_code = kRenoDxCompNoiseNMBDMLmbPc; out_size = sizeof(kRenoDxCompNoiseNMBDMLmbPc); break;
+                default: out_code = kRenoDxCompNoiseLmbPc; out_size = sizeof(kRenoDxCompNoiseLmbPc); break;
+            }
+        } else {
+            switch (dm_nmb) {
+                case 1u: out_code = kRenoDxCompDMLmbPc; out_size = sizeof(kRenoDxCompDMLmbPc); break;
+                case 2u: out_code = kRenoDxCompNMBLmbPc; out_size = sizeof(kRenoDxCompNMBLmbPc); break;
+                case 3u: out_code = kRenoDxCompNMBDMLmbPc; out_size = sizeof(kRenoDxCompNMBDMLmbPc); break;
+                default: out_code = kRenoDxCompPlainLmbPc; out_size = sizeof(kRenoDxCompPlainLmbPc); break;
+            }
+        }
+    } else if (abi == kAbiCnf) {
+        RDX_PICK_COMP(kRenoDxComp, Cnf)
     } else {
-        RDX_PICK_COMP(kRenoDxComp)
+        RDX_PICK_COMP(kRenoDxComp, )
     }
 #undef RDX_PICK_COMP
 }
@@ -2322,6 +2640,34 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         bool matched = false;
         uint8_t kind = kShaderComposite;
         uint8_t variant_flags = 0;
+
+        // 0. CNF 2: all of its programs are told by their layout. One with another layout stays the host's.
+        const bool cnf_comp_sig = matches_composite_dxbc_signature(shader->code, sz);
+        if (cnf_comp_sig || matches_cnf_blit_dxbc_signature(shader->code, sz)) {
+            const DxilAnalysis dx = analyze_ps_dxil(shader->code, sz);
+            if (dx.has_cnf_ids) {
+                if (!dx.parsed || dx.has_discard) return false;
+                if (cnf_comp_sig && dx.has_comp_sig) {
+                    kind = kShaderComposite;
+                    variant_flags = (dx.has_dm ? 1u : 0u) | (dx.has_nmb ? 2u : 0u) |
+                                    (dx.has_mlut ? 4u : 0u) | (dx.has_noise ? 8u : 0u);
+                } else if (!cnf_comp_sig && dx.pc_fingerprint == kCnfPqLayout) {
+                    kind = kShaderPqOutput;
+                } else if (!cnf_comp_sig && dx.pc_fingerprint == kCnfUiLayout) {
+                    kind = kShaderUiHdr;
+                } else {
+                    if (cnf_comp_sig && !g_cnf_unknown.exchange(true, std::memory_order_relaxed)) {
+                        log_warn("PS_Composite uses an unknown CNF layout (size=%zu, fingerprint=0x%016llX); not replaced. This CNF version needs a larp-hdr update.",
+                                 sz, static_cast<unsigned long long>(dx.pc_fingerprint));
+                    }
+                    return false;
+                }
+                matched = true;
+                log_info("CNF %s matched via DXIL analyzer (size=%zu, hash=0x%016llX, variant=%u)",
+                         kind == kShaderComposite ? "PS_Composite" : (kind == kShaderPqOutput ? "PQ output" : "HDR UI"),
+                         sz, static_cast<unsigned long long>(fnv1a64(shader->code, sz)), static_cast<unsigned>(variant_flags));
+            }
+        }
 
         // 1. Check final PQ display output shader (6c948c6e56430fb7)
         bool pq_size_hit = false;
@@ -2394,6 +2740,10 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
             // 4. Universal DXBC ISG1/OSG1 + DXIL bitcode analyzer for any larp fork (exact DM/NMB/MLUT/Noise + heap_view_slot)
             if (!matched && matches_composite_dxbc_signature(shader->code, sz)) {
                 const DxilAnalysis dx = analyze_ps_dxil(shader->code, sz);
+                if (dx.has_pc_ids && !dx.has_comp_sig && !dx.has_discard && !g_lmb_pc_unknown.exchange(true, std::memory_order_relaxed)) {
+                    log_warn("PS_Composite uses an unknown LMB PC bindless layout (size=%zu, fingerprint=0x%016llX); not replaced. This LMB version needs a larp-hdr update.",
+                             sz, static_cast<unsigned long long>(dx.pc_fingerprint));
+                }
                 if (dx.parsed && dx.has_comp_sig) {
                     matched = true;
                     kind = kShaderComposite;
@@ -2434,7 +2784,7 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
                 }
                 if (kind == kShaderComposite && dx_info.has_comp_sig &&
                     !(dx_info.has_vk_cb128 && dx_info.has_vk_space2) &&
-                    !dx_info.has_lmb_space2_cbv) {
+                    !dx_info.has_lmb_space2_cbv && !dx_info.has_pc_ids && !dx_info.has_cnf_ids) {
                     if (!dx_info.has_grad_const && !g_host_no_gradient.exchange(true, std::memory_order_relaxed)) {
                         log_info("Auto-detected host LARP_NO_SCREEN_GRADIENT in PS_Composite; preserving screen-gradient strip.");
                     }
@@ -2448,6 +2798,15 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
             }
         }
 
+        // Tequila's quad-mask pixel programs share these signatures but lay out their user data differently and discard
+        // pixels, which the replacements do not. They only draw world passes; leave them alone.
+        if (dx_info.parsed && dx_info.has_vk_cb128 && dx_info.has_vk_space2 && dx_info.has_discard) return false;
+        // The same goes for LMB's PC bindless quad programs. A bindless PQ or UI program with another layout stays the host's:
+        // a replacement for a different root signature would only make LMB refuse the pipeline.
+        if (dx_info.has_pc_ids && (!dx_info.parsed || dx_info.has_discard || kind == kShaderUiHdr ||
+                                   (kind == kShaderComposite && !dx_info.has_comp_sig) ||
+                                   (kind == kShaderPqOutput && dx_info.pc_fingerprint != kLmbPcPqLayout))) return false;
+
         LayoutInfo linfo{};
         {
             std::shared_lock<std::shared_mutex> lock(g_layout_mutex);
@@ -2459,12 +2818,20 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
             log_warn("Matched %s pixel shader (size=%zu), but its root signature lacks compatible b13/space50; skipping.", kname, sz);
             return false;
         }
+        if (dx_info.has_cnf_ids != (linfo.abi == kAbiCnf)) {
+            log_warn("Matched a pixel shader (size=%zu), but its bindings and root signature belong to different hosts; skipping.", sz);
+            return false;
+        }
 
         // Determine exact replacement ABI from the incoming shader's own PSV0 resource bindings
         uint8_t abi = linfo.abi;
         if (dx_info.parsed) {
-            if (dx_info.has_vk_cb128 && dx_info.has_vk_space2) {
-                abi = kAbiVodkaPromoted;
+            if (dx_info.has_cnf_ids) {
+                abi = kAbiCnf;
+            } else if (dx_info.has_pc_ids) {
+                abi = kAbiLmbPc;
+            } else if (dx_info.has_vk_cb128 && dx_info.has_vk_space2) {
+                abi = (kind == kShaderComposite && dx_info.has_vignette_lut) ? kAbiTequilaPromoted : kAbiVodkaPromoted;
             } else if (kind == kShaderComposite) {
                 if (dx_info.has_space3_a && dx_info.has_space3_b) abi = kAbiLmbUldc;
                 else if (dx_info.has_t252 && !dx_info.has_t253 && dx_info.has_global_samplers) abi = kAbiLmbT252;
@@ -2475,12 +2842,20 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
                 else abi = kAbiClassic;
             }
         }
-        if (abi != kAbiClassic) {
+        // PQ and UI layouts are the same in Vodka and Tequila, so only the composite tells which host this is.
+        if (abi != kAbiClassic &&
+            !(abi == kAbiVodkaPromoted && g_active_abi.load(std::memory_order_relaxed) == kAbiTequilaPromoted)) {
             g_active_abi.store(abi, std::memory_order_relaxed);
         }
 
         if (kind == kShaderPqOutput) {
-            if (abi == kAbiVodkaPromoted) {
+            if (abi == kAbiCnf) {
+                shader->code = kRenoDxPq6c94Cnf;
+                shader->code_size = sizeof(kRenoDxPq6c94Cnf);
+            } else if (abi == kAbiLmbPc) {
+                shader->code = kRenoDxPq6c94LmbPc;
+                shader->code_size = sizeof(kRenoDxPq6c94LmbPc);
+            } else if (abi == kAbiVodkaPromoted) {
                 shader->code = kRenoDxPq6c94Vodka;
                 shader->code_size = sizeof(kRenoDxPq6c94Vodka);
             } else if (abi == kAbiLmbUldc) {
@@ -2494,7 +2869,10 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
                 shader->code_size = sizeof(kRenoDxPq6c94);
             }
         } else if (kind == kShaderUiHdr) {
-            if (abi == kAbiVodkaPromoted) {
+            if (abi == kAbiCnf) {
+                shader->code = kRenoDxUi886eCnf;
+                shader->code_size = sizeof(kRenoDxUi886eCnf);
+            } else if (abi == kAbiVodkaPromoted) {
                 shader->code = kRenoDxUi886eVodka;
                 shader->code_size = sizeof(kRenoDxUi886eVodka);
             } else if (abi == kAbiLmbUldc) {
@@ -2551,6 +2929,7 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                 g_renodx_psos[slot].pw_word.store(1u, std::memory_order_relaxed);
                 g_renodx_psos[slot].flags_word.store(2u, std::memory_order_relaxed);
                 g_renodx_psos[slot].is_root_cbv.store(is_root_cbv ? 1u : 0u, std::memory_order_relaxed);
+                g_renodx_psos[slot].borrows_cbv.store(abi == kAbiCnf ? 1u : 0u, std::memory_order_relaxed);
                 g_renodx_psos[slot].pipeline_handle.store(pipeline.handle, std::memory_order_release);
                 if (slot == hw) {
                     g_renodx_pso_highwater.store(hw + 1, std::memory_order_release);
@@ -2593,6 +2972,7 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
             }
         }
         if (is_planes_layout) {
+            const bool small_block = pinfo.word_count <= 8u; // larp's planes.rs; Tequila's present pass has more
             const reshade::api::shader_desc *ps_desc = nullptr;
             bool blend_on = false;
             for (uint32_t i = 0; i < subobject_count; ++i) {
@@ -2604,10 +2984,24 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                 }
             }
             uint8_t pw_word = 1u, flags_word = 2u;
-            if (ps_desc && ps_desc->code &&
+            const bool is_larp_planes = small_block && ps_desc && ps_desc->code &&
                 matches_larp_planes_ps(ps_desc->code, ps_desc->code_size, pw_word, flags_word) &&
-                pw_word < pinfo.word_count && flags_word < pinfo.word_count && pw_word != flags_word) {
-                const uint8_t pkind = blend_on ? kShaderLarpPlanesUi : kShaderLarpPlanesBase;
+                pw_word < pinfo.word_count && flags_word < pinfo.word_count && pw_word != flags_word;
+            const bool is_cnf_planes = pinfo.is_cnf && ps_desc && matches_cnf_planes_ps(ps_desc->code, ps_desc->code_size);
+            const TqMatch tq = (!small_block && !pinfo.is_cnf && ps_desc && ps_desc->code)
+                ? match_tequila_screen_ps(ps_desc->code, ps_desc->code_size, pinfo.word_count) : TqMatch::No;
+            const bool is_tequila_screen = tq != TqMatch::No;
+            if (is_tequila_screen) {
+                pw_word = static_cast<uint8_t>(kTqWordWhite);
+                flags_word = static_cast<uint8_t>(kTqWordWhat);
+            } else if (is_cnf_planes) {
+                pw_word = static_cast<uint8_t>(kCnfPlanesWordWhite);
+                flags_word = static_cast<uint8_t>(kCnfPlanesWordUiSdr);
+            }
+            if (is_larp_planes || is_tequila_screen || is_cnf_planes) {
+                const uint8_t pkind = is_tequila_screen ? kShaderTequilaScreen
+                                    : is_cnf_planes     ? kShaderCnfPlanes
+                                                        : (blend_on ? kShaderLarpPlanesUi : kShaderLarpPlanesBase);
                 bool stored = false;
                 {
                     std::lock_guard<std::mutex> lock(g_pso_write_mutex);
@@ -2626,11 +3020,12 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                         g_renodx_psos[slot].pw_word.store(pw_word, std::memory_order_relaxed);
                         g_renodx_psos[slot].flags_word.store(flags_word, std::memory_order_relaxed);
                         g_renodx_psos[slot].is_root_cbv.store(0u, std::memory_order_relaxed);
+                        g_renodx_psos[slot].is_fallback.store(tq == TqMatch::Fallback ? 1u : 0u, std::memory_order_relaxed);
                         g_renodx_psos[slot].pipeline_handle.store(pipeline.handle, std::memory_order_release);
                         if (slot == hw) {
                             g_renodx_pso_highwater.store(hw + 1, std::memory_order_release);
                         }
-                        if (blend_on) {
+                        if (pkind != kShaderLarpPlanesBase) {
                             g_planes_ui_pso_count.fetch_add(1, std::memory_order_relaxed);
                         }
                         stored = true;
@@ -2638,7 +3033,7 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                 }
                 if (stored) {
                     log_info("Hooked host %s compositor PSO (handle=0x%llX, root_param=%u, pw_word=%u, flags_word=%u)",
-                             blend_on ? "2-plane HDR UI" : "base-plane HDR",
+                             tq == TqMatch::Fallback ? "Tequila/Darner interface (unknown version, fallback)" : is_tequila_screen ? "Tequila/Darner interface" : is_cnf_planes ? "CNF interface" : (blend_on ? "2-plane HDR UI" : "base-plane HDR"),
                              static_cast<unsigned long long>(pipeline.handle),
                              pinfo.param_index, static_cast<unsigned>(pw_word), static_cast<unsigned>(flags_word));
                 }
@@ -2673,7 +3068,7 @@ void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pipeline
                 g_pq_pso_count.fetch_sub(1, std::memory_order_relaxed);
             } else if (kind == kShaderUiHdr) {
                 g_ui_pso_count.fetch_sub(1, std::memory_order_relaxed);
-            } else if (kind == kShaderLarpPlanesUi) {
+            } else if (kind == kShaderLarpPlanesUi || kind == kShaderTequilaScreen || kind == kShaderCnfPlanes) {
                 g_planes_ui_pso_count.fetch_sub(1, std::memory_order_relaxed);
             } else if (kind == kShaderLarpPlanesBase) {
                 // No separate counter
@@ -2705,6 +3100,9 @@ void on_reset_command_list(reshade::api::command_list *cmd_list) {
         st->layout_handle = 0;
         st->param_index = UINT32_MAX;
         st->is_root_cbv = false;
+        st->borrows_cbv = false;
+        st->host_cbv_layout = 0;
+        st->host_cbv = {};
     }
 }
 
@@ -2729,7 +3127,7 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
             const uint8_t kind = g_renodx_psos[i].kind.load(std::memory_order_relaxed);
             const bool is_root_cbv = (g_renodx_psos[i].is_root_cbv.load(std::memory_order_relaxed) != 0u);
             if (cmd_list && layout.handle != 0 && param_idx != UINT32_MAX) {
-                if (kind == kShaderLarpPlanesUi || kind == kShaderLarpPlanesBase) {
+                if (is_host_compositor(kind)) {
                     if (st) {
                         st->layout_handle = layout.handle;
                         st->param_index = param_idx;
@@ -2737,12 +3135,15 @@ void on_bind_pipeline(reshade::api::command_list *cmd_list, reshade::api::pipeli
                         st->pw_word = g_renodx_psos[i].pw_word.load(std::memory_order_relaxed);
                         st->flags_word = g_renodx_psos[i].flags_word.load(std::memory_order_relaxed);
                         st->is_root_cbv = false;
+                        st->is_fallback = (g_renodx_psos[i].is_fallback.load(std::memory_order_relaxed) != 0u);
                         st->active = true;
                     }
                     return;
                 }
-                bind_renodx_constants(cmd_list, layout, param_idx, kind, is_root_cbv);
+                const bool borrows_cbv = (g_renodx_psos[i].borrows_cbv.load(std::memory_order_relaxed) != 0u);
+                if (!borrows_cbv) bind_renodx_constants(cmd_list, layout, param_idx, kind, is_root_cbv); // (borrowed: at the draw alone)
                 if (st) {
+                    st->borrows_cbv = borrows_cbv;
                     st->layout_handle = layout.handle;
                     st->param_index = param_idx;
                     st->kind = kind;
@@ -2777,6 +3178,92 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
     if ((stages & reshade::api::shader_stage::pixel) == static_cast<reshade::api::shader_stage>(0)) return;
     auto *st = cmd_list->get_private_data<ActiveCmdPso>();
     if (!st || !st->active) return;
+
+    if (st->kind == kShaderTequilaScreen) {
+        // The host sets the whole block at once, right before its draw
+        if (tl_in_planes_override || !values || first != 0u || count <= kTqWordWhite) return;
+        if (st->layout_handle != layout.handle || layout_param != st->param_index) return;
+        if (!g_hdr_applied.load(std::memory_order_relaxed) || !g_last_sc_is_pq.load(std::memory_order_relaxed)) return;
+
+        const auto *words = static_cast<const uint32_t *>(values);
+        TqFallback whose = kTqFallbackNone;
+        if (st->is_fallback) {
+            if (count < kDarnerWords) return;
+            whose = recognize_tequila_words(words, count);
+            if (whose == kTqFallbackRejected) {
+                g_tq_fallback.store(kTqFallbackRejected, std::memory_order_relaxed);
+                if (!g_tq_fallback_rejected_logged.exchange(true, std::memory_order_relaxed)) {
+                    log_warn("Fallback for the unknown Tequila/Darner interface compositor: its constants are not as expected (flags=0x%X); UI Brightness is not applied. This version needs a larp-hdr update.",
+                             words[kTqWordWhat]);
+                }
+                return;
+            }
+        }
+        const uint32_t what = words[kTqWordWhat];
+        float white = 0.0f;
+        std::memcpy(&white, &words[kTqWordWhite], sizeof(white));
+        if ((what & kTqCovered) == 0u || !(white > 0.0f)) return;
+
+        // `white` belongs to the interface alone unless the picture is brought to it too or Tequila grades with it.
+        uint32_t word = UINT32_MAX;
+        if ((what & kTqInLight) != 0u && count >= kTqWordsWithLight) word = kTqWordShines;
+        else if ((what & kTqOverIsPlain) != 0u && (what & kTqRenoDx) != 0u && count >= kTqWordsWithLight && words[kTqWordShines] != 0u) word = kTqWordShines; // 0 before 1.0.0
+        else if ((what & kTqOverIsPlain) != 0u && (what & (kTqUnderIsPlain | kTqRenoDx)) == 0u) word = kTqWordWhite;
+        if (word == UINT32_MAX) return;
+
+        if (st->is_fallback) {
+            g_tq_fallback.store(whose, std::memory_order_relaxed);
+            if (!g_tq_fallback_active_logged.exchange(true, std::memory_order_relaxed)) {
+                log_info("Fallback for the unknown Tequila/Darner interface compositor is active: its constants are as expected from %s, UI Brightness is applied.",
+                         whose == kTqFallbackDarner ? "Darner" : "Tequila");
+            }
+        }
+        g_planes_ui_draw_count.fetch_add(1, std::memory_order_relaxed);
+        const RenoDXShaderData data = read_shader_data_lockfree();
+        if (data.flags > 0.5f && data.ui_nits > 0.5f) {
+            float ui_nits = data.ui_nits;
+            if (word == kTqWordShines) {
+                // Keep the host's blend mode (linear coverage if negative)
+                float shines = 0.0f;
+                std::memcpy(&shines, &words[kTqWordShines], sizeof(shines));
+                ui_nits = std::copysign(ui_nits, shines);
+            }
+            tl_in_planes_override = true;
+            cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, layout_param, word, 1u, &ui_nits);
+            tl_in_planes_override = false;
+        }
+        return;
+    }
+
+    if (st->kind == kShaderCnfPlanes) {
+        // CNF sets the whole block at once, right before its draw
+        if (tl_in_planes_override || !values || first != 0u || count != kCnfPlanesWords) return;
+        if (st->layout_handle != layout.handle || layout_param != st->param_index) return;
+        if (!g_hdr_applied.load(std::memory_order_relaxed) || !g_last_sc_is_pq.load(std::memory_order_relaxed)) return;
+
+        const auto *words = static_cast<const uint32_t *>(values);
+        float white = 0.0f;
+        std::memcpy(&white, &words[kCnfPlanesWordWhite], sizeof(white));
+        if (words[kCnfPlanesWordCount] > kCnfPlanesViews || words[kCnfPlanesWordBaseSdr] > 1u || words[kCnfPlanesWordUiSdr] > 1u ||
+            !(white >= 1.0f && white <= 10000.0f)) {
+            if (!g_cnf_planes_rejected_logged.exchange(true, std::memory_order_relaxed)) {
+                log_warn("CNF's interface compositor has unexpected constants (planes=%u, sdr=%u/%u, white=%.1f); UI Brightness is not applied. This version needs a larp-hdr update.",
+                         words[kCnfPlanesWordCount], words[kCnfPlanesWordBaseSdr], words[kCnfPlanesWordUiSdr], white);
+            }
+            return;
+        }
+        // `white` belongs to the interface alone unless the picture is SDR as well
+        if (words[kCnfPlanesWordCount] < 2u || words[kCnfPlanesWordUiSdr] == 0u || words[kCnfPlanesWordBaseSdr] != 0u) return;
+
+        g_planes_ui_draw_count.fetch_add(1, std::memory_order_relaxed);
+        const RenoDXShaderData data = read_shader_data_lockfree();
+        if (data.flags > 0.5f && data.ui_nits > 0.5f) {
+            tl_in_planes_override = true;
+            cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, layout_param, kCnfPlanesWordWhite, 1u, &data.ui_nits);
+            tl_in_planes_override = false;
+        }
+        return;
+    }
 
     if (st->kind == kShaderLarpPlanesUi || st->kind == kShaderLarpPlanesBase) {
         if (tl_in_planes_override || !values || count < 2u) return;
@@ -2826,38 +3313,72 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
         return;
     }
 
-    if (st->layout_handle == layout.handle && layout_param != st->param_index) {
+    if (!st->borrows_cbv && st->layout_handle == layout.handle && layout_param != st->param_index) {
         bind_renodx_constants(cmd_list, layout, st->param_index, st->kind, st->is_root_cbv);
     }
 }
 
-void on_push_descriptors(reshade::api::command_list *cmd_list, reshade::api::shader_stage stages, reshade::api::pipeline_layout layout, uint32_t layout_param, const reshade::api::descriptor_table_update &) {
+void on_push_descriptors(reshade::api::command_list *cmd_list, reshade::api::shader_stage stages, reshade::api::pipeline_layout layout, uint32_t layout_param, const reshade::api::descriptor_table_update &update) {
     if (!cmd_list || tl_in_cbv_override) return;
     if ((stages & reshade::api::shader_stage::pixel) == static_cast<reshade::api::shader_stage>(0)) return;
     auto *st = cmd_list->get_private_data<ActiveCmdPso>();
-    if (!st || !st->active || !st->is_root_cbv) return;
-    if (st->kind == kShaderLarpPlanesUi || st->kind == kShaderLarpPlanesBase) return;
+    if (st && layout_param == g_cnf_cbv_param.load(std::memory_order_relaxed)) {
+        // CNF: remember the host's b13/space100 to restore it after our draw
+        if (update.type == reshade::api::descriptor_type::constant_buffer && update.count == 1u && update.descriptors) {
+            st->host_cbv_layout = layout.handle;
+            st->host_cbv = *static_cast<const reshade::api::buffer_range *>(update.descriptors);
+        }
+    }
+    if (!st || !st->active || !st->is_root_cbv || st->borrows_cbv) return;
+    if (is_host_compositor(st->kind)) return;
     if (st->layout_handle == layout.handle && layout_param == st->param_index) {
         // Host (e.g. LMB hdr_join) just bound its own b13/space50 Root CBV; immediately override with RenoDX's CBV.
         bind_renodx_constants(cmd_list, layout, st->param_index, st->kind, true);
     }
 }
 
-bool on_draw(reshade::api::command_list *cmd_list, uint32_t, uint32_t, uint32_t, uint32_t) {
+// The active state of a tracked PSO that reads our constants from a root CBV, or null
+ActiveCmdPso *active_root_cbv_pso(reshade::api::command_list *cmd_list) {
     auto *st = cmd_list ? cmd_list->get_private_data<ActiveCmdPso>() : nullptr;
-    if (st && st->active && st->is_root_cbv &&
-        st->kind != kShaderLarpPlanesUi && st->kind != kShaderLarpPlanesBase) {
-        bind_renodx_constants(cmd_list, {st->layout_handle}, st->param_index, st->kind, true);
-    }
-    return false;
+    return (st && st->active && st->is_root_cbv && !is_host_compositor(st->kind)) ? st : nullptr;
 }
 
-bool on_draw_indexed(reshade::api::command_list *cmd_list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
-    auto *st = cmd_list ? cmd_list->get_private_data<ActiveCmdPso>() : nullptr;
-    if (st && st->active && st->is_root_cbv &&
-        st->kind != kShaderLarpPlanesUi && st->kind != kShaderLarpPlanesBase) {
-        bind_renodx_constants(cmd_list, {st->layout_handle}, st->param_index, st->kind, true);
-    }
+// CNF: give b13/space100 back to the host. Right after the draw, while its root signature is certainly still set.
+void restore_host_cbv(reshade::api::command_list *cmd_list, const ActiveCmdPso &st) {
+    if (st.host_cbv_layout != st.layout_handle || st.host_cbv.buffer.handle == 0) return; // not bound yet: nothing to restore
+    reshade::api::descriptor_table_update upd{};
+    upd.count = 1;
+    upd.type = reshade::api::descriptor_type::constant_buffer;
+    upd.descriptors = &st.host_cbv;
+    tl_in_cbv_override = true;
+    cmd_list->push_descriptors(reshade::api::shader_stage::pixel, {st.layout_handle}, st.param_index, upd);
+    tl_in_cbv_override = false;
+}
+
+bool on_draw(reshade::api::command_list *cmd_list, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex, uint32_t first_instance) {
+    auto *st = active_root_cbv_pso(cmd_list);
+    if (!st) return false;
+    bind_renodx_constants(cmd_list, {st->layout_handle}, st->param_index, st->kind, true);
+    if (!st->borrows_cbv) return false;
+    cmd_list->draw(vertex_count, instance_count, first_vertex, first_instance);
+    restore_host_cbv(cmd_list, *st);
+    return true;
+}
+
+bool on_draw_indexed(reshade::api::command_list *cmd_list, uint32_t index_count, uint32_t instance_count, uint32_t first_index, int32_t vertex_offset, uint32_t first_instance) {
+    auto *st = active_root_cbv_pso(cmd_list);
+    if (!st) return false;
+    bind_renodx_constants(cmd_list, {st->layout_handle}, st->param_index, st->kind, true);
+    if (!st->borrows_cbv) return false;
+    cmd_list->draw_indexed(index_count, instance_count, first_index, vertex_offset, first_instance);
+    restore_host_cbv(cmd_list, *st);
+    return true;
+}
+
+// (The host's command signature is not known here, so an indirect draw cannot be reissued and a borrowed CBV stays ours.)
+bool on_draw_indirect(reshade::api::command_list *cmd_list, reshade::api::indirect_command type, reshade::api::resource, uint64_t, uint32_t, uint32_t) {
+    if (type == reshade::api::indirect_command::dispatch || type == reshade::api::indirect_command::dispatch_rays) return false;
+    if (auto *st = active_root_cbv_pso(cmd_list)) bind_renodx_constants(cmd_list, {st->layout_handle}, st->param_index, st->kind, true);
     return false;
 }
 
@@ -3003,7 +3524,10 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     const uint8_t active_abi = g_active_abi.load(std::memory_order_relaxed);
     const char *abi_tag = (active_abi == kAbiLmbUldc) ? " [LMB ULDC]"
                         : ((active_abi == kAbiLmbT252) ? " [LMB]"
-                        : ((active_abi == kAbiVodkaPromoted) ? " [Vodka]" : ""));
+                        : ((active_abi == kAbiVodkaPromoted) ? " [Vodka]"
+                        : ((active_abi == kAbiTequilaPromoted) ? " [Tequila/Darner]"
+                        : ((active_abi == kAbiLmbPc) ? " [LMB Bindless]"
+                        : ((active_abi == kAbiCnf) ? " [CNF]" : "")))));
     if (g_host_b13_too_small.load(std::memory_order_relaxed)) {
         ImGui::TextColored(ImVec4(1.00f, 0.35f, 0.25f, 1.0f),
                            "WARNING: Host built-in hdr_tonemap is active (<30 DW) - set hdr_tonemap = off & restart!");
@@ -3031,9 +3555,11 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
                            "PQ Output Hook: Loaded (%u PSO)", pq_psos);
     }
 
-    if (planes_ui_draws > 0) {
+    const uint8_t tq_fallback = g_tq_fallback.load(std::memory_order_relaxed);
+    if (planes_ui_draws > 0 && tq_fallback != kTqFallbackRejected) {
         ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
-                           "HDR UI Hook (2-Plane Compositor): ACTIVE (%u PSO, %llu draws)",
+                           "HDR UI Hook (2-Plane Compositor): ACTIVE%s (%u PSO, %llu draws)",
+                           tq_fallback == kTqFallbackTequila ? " [Fallback: Tequila]" : tq_fallback == kTqFallbackDarner ? " [Fallback: Darner]" : "",
                            planes_ui_psos, static_cast<unsigned long long>(planes_ui_draws));
     }
     if (ui_draws > 0) {
@@ -3043,6 +3569,16 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     } else if (planes_ui_draws == 0 && (ui_psos > 0 || planes_ui_psos > 0)) {
         ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.30f, 1.0f),
                            "HDR UI Hook: Loaded (%u 1-plane, %u 2-plane PSO)", ui_psos, planes_ui_psos);
+    }
+    if (tq_fallback != kTqFallbackNone) {
+        const bool rejected = tq_fallback == kTqFallbackRejected;
+        ImGui::PushStyleColor(ImGuiCol_Text, rejected ? ImVec4(1.00f, 0.55f, 0.35f, 1.0f) : ImVec4(0.95f, 0.85f, 0.30f, 1.0f));
+        ImGui::TextWrapped("%s",
+            rejected ? "Unknown Tequila/Darner version: the fallback could not be used, so UI Brightness has no effect on its HUD and menus. Check for a larp-hdr update."
+            : tq_fallback == kTqFallbackDarner ? "Unknown Darner version: using the UI Brightness fallback. If the HUD's brightness looks wrong, check for a larp-hdr update."
+            : tq_fallback == kTqFallbackTequila ? "Unknown Tequila version: using the UI Brightness fallback. If the HUD's brightness looks wrong, check for a larp-hdr update."
+            : "Unknown Tequila/Darner version: the UI Brightness fallback is waiting for the HUD or a menu.");
+        ImGui::PopStyleColor();
     }
 
     ImGui::Spacing();
@@ -3468,6 +4004,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             reshade::register_event<reshade::addon_event::push_descriptors>(on_push_descriptors);
             reshade::register_event<reshade::addon_event::draw>(on_draw);
             reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+            reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_draw_indirect);
             reshade::register_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
             reshade::register_overlay("RenoDX", draw_renodx_overlay);
             reshade::register_overlay(nullptr, draw_renodx_overlay);
@@ -3476,6 +4013,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
             reshade::unregister_overlay("RenoDX", draw_renodx_overlay);
             reshade::unregister_overlay(nullptr, draw_renodx_overlay);
             reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
+            reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_draw_indirect);
             reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
             reshade::unregister_event<reshade::addon_event::draw>(on_draw);
             reshade::unregister_event<reshade::addon_event::push_descriptors>(on_push_descriptors);

@@ -85,7 +85,10 @@ float4 main(PSInput input) : SV_Target0
     float knee_frac  = row80.w;
     float slope_s    = asfloat(vk_cb1[6].x);
 
-    uint cb0_base = (ud[2u + ud[2].z].y & 3u) << 2u;
+    // Words 9 and 10 are the raw-view shifts and a zero added to rows: in that order in vodka and tequila, swapped in
+    // Darner and Suspect Native. One of the two is always 0, so this reads either.
+    uint4 vk_sh = ud[2u + min(ud[2].y, ud[2].z)];
+    uint cb0_base = ((vk_sh.y | vk_sh.z) & 3u) << 2u;
 
     uint xfer_mode = vk_cb0.Load(safe_raw_off(cb0_base, 88u));
     uint do_d65    = vk_cb0.Load(safe_raw_off(cb0_base, 92u));
